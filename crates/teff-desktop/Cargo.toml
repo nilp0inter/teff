@@ -1,0 +1,24 @@
+[package]
+name = "teff-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Offline Teff Markdown review desktop application"
+
+[lib]
+name = "teff_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+serde.workspace = true
+tauri.workspace = true
+teff-service = { path = "../teff-service" }
+teff-git = { path = "../teff-git" }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

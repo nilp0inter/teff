@@ -1,0 +1,27 @@
+[package]
+name = "teff-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Offline stdio Model Context Protocol server for Teff"
+
+[lib]
+name = "teff_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "teff-mcp"
+path = "src/main.rs"
+
+[dependencies]
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+teff-service = { path = "../teff-service" }
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

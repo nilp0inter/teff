@@ -1,0 +1,59 @@
+[package]
+name = "teff-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[lib]
+name = "teff_fuzz"
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+teff-core = { path = "../crates/teff-core" }
+teff-format = { path = "../crates/teff-format" }
+teff-merge = { path = "../crates/teff-merge" }
+teff-service = { path = "../crates/teff-service" }
+tempfile = "=3.27.0"
+
+[[bin]]
+name = "format_parse"
+path = "fuzz_targets/format_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fixture_mutation"
+path = "fuzz_targets/fixture_mutation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "service_external"
+path = "fuzz_targets/service_external.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "merge_triple"
+path = "fuzz_targets/merge_triple.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "core_history"
+path = "fuzz_targets/core_history.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

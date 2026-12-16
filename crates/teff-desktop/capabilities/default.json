@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Default capability for the Teff main window",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

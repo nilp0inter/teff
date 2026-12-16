@@ -1,0 +1,14 @@
+[package]
+name = "teff-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Lossless Teff Markdown footnote/XML codec and integrity primitives"
+
+[dependencies]
+pulldown-cmark.workspace = true
+roxmltree.workspace = true
+quick-xml.workspace = true
+teff-core = { path = "../teff-core" }
+uuid.workspace = true

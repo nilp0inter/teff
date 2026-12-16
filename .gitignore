@@ -1,0 +1,25 @@
+# Rust build output
+/target/
+**/target/
+
+# Nix and direnv
+/result
+/result-*
+/.direnv/
+
+# Tauri / JavaScript tooling (when desktop UI is added)
+node_modules/
+/dist/
+*.tsbuildinfo
+
+# Local environment and editor files
+.env
+.env.local
+*.log
+.DS_Store
+.idea/
+.vscode/
+
+# Fuzzing artifacts
+fuzz/artifacts/
+fuzz/corpus/

@@ -1,0 +1,16 @@
+[package]
+name = "teff-scenarios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Black-box functional scenario suite for Teff"
+
+[dev-dependencies]
+teff-core = { path = "../teff-core" }
+teff-format = { path = "../teff-format" }
+teff-git = { path = "../teff-git" }
+teff-merge = { path = "../teff-merge" }
+teff-service = { path = "../teff-service" }
+serde_json.workspace = true
+tempfile.workspace = true

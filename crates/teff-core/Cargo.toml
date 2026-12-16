@@ -1,0 +1,14 @@
+[package]
+name = "teff-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Pure Teff review domain: histories, anchors, integrity, quarantine, and CI aggregation"
+
+[dependencies]
+teff-merkle = { path = "../teff-merkle" }
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

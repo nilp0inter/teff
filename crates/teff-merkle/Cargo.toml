@@ -1,0 +1,10 @@
+[package]
+name = "teff-merkle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Shared SHA-1 digest and domain-separated Merkle tree primitives"
+
+[dependencies]
+sha1.workspace = true

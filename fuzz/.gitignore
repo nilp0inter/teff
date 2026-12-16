@@ -1,0 +1,3 @@
+# Seed corpora are versioned; generated crash artifacts and build output are not.
+!corpus/
+!corpus/**

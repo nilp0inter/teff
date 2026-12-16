@@ -1,0 +1,12 @@
+[package]
+name = "teff-merge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Pure semantic three-way merge for Teff documents"
+
+[dependencies]
+diffy.workspace = true
+teff-core = { path = "../teff-core" }
+teff-format = { path = "../teff-format" }
