@@ -388,3 +388,48 @@ export interface BodyEdit {
 export interface DirectEditRequest {
   edits: BodyEdit[];
 }
+
+export interface WorkspaceFileEntry {
+  path: string;
+  relative_path: string;
+  name: string;
+  is_dir: boolean;
+  open_discussions: number;
+  pending_suggestions: number;
+  has_desync: boolean;
+  valid: boolean;
+  ambiguous: boolean;
+  modified_ms: number | null;
+}
+
+export interface WorkspaceListing {
+  root: string;
+  name: string;
+  repo_root: string | null;
+  entries: WorkspaceFileEntry[];
+}
+
+export interface GitIdentityView {
+  name: string | null;
+  email: string | null;
+}
+
+export interface GitCommitSummary {
+  sha: string;
+  short_sha: string;
+  author: string;
+  relative_date: string;
+  subject: string;
+}
+
+export interface DocumentFingerprint {
+  path: string;
+  content_token: string;
+  modified_ms: number | null;
+  size: number;
+}
+
+export interface DocumentChangedPayload {
+  path: string;
+  content_token: string;
+}

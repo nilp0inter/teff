@@ -2,6 +2,9 @@
 //! desktop UI uses the same validated operations and domain results as MCP
 //! and the CLI.
 
+use std::path::PathBuf;
+
+use tauri::State;
 use teff_service::{
     AddCommentRequest, AddSuggestionRequest, ApplyAcceptedRequest, ContentToken, DecideRequest,
     DirectEditRequest, DocumentView, GitCommitRequest, GitCommitView, GitFetchMergeRequest,
@@ -11,6 +14,12 @@ use teff_service::{
 };
 
 use crate::error::CommandError;
+use crate::workspace::{
+    DocumentFingerprint, DocumentWatcher, GitCommitSummary, GitIdentityView, WorkspaceListing,
+    create_directory_impl, create_document_impl, default_workspace_path_impl,
+    document_fingerprint_impl, git_recent_commits_impl, git_remotes_impl, git_user_identity_impl,
+    list_workspace_files_impl, rename_document_impl,
+};
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn open_document(path: String) -> Result<DocumentView, CommandError> {
@@ -172,4 +181,70 @@ pub fn resolve_semantic_conflicts(
     Ok(TeffService::resolve_semantic_conflicts(
         &repo_path, &request,
     )?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn default_workspace_path() -> Result<Option<String>, CommandError> {
+    default_workspace_path_impl()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn list_workspace_files(root: String) -> Result<WorkspaceListing, CommandError> {
+    list_workspace_files_impl(&root)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn create_document(
+    path: String,
+    initial_content: Option<String>,
+) -> Result<DocumentView, CommandError> {
+    create_document_impl(&path, initial_content)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn create_directory(path: String) -> Result<String, CommandError> {
+    create_directory_impl(&path)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn rename_document(from: String, to: String) -> Result<String, CommandError> {
+    rename_document_impl(&from, &to)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn git_user_identity(path: Option<String>) -> Result<GitIdentityView, CommandError> {
+    Ok(git_user_identity_impl(path.as_deref()))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn git_remotes(repo_path: String) -> Result<Vec<String>, CommandError> {
+    git_remotes_impl(&repo_path)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn git_recent_commits(
+    repo_path: String,
+    relative_path: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<GitCommitSummary>, CommandError> {
+    git_recent_commits_impl(&repo_path, relative_path.as_deref(), limit)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn document_fingerprint(path: String) -> Result<DocumentFingerprint, CommandError> {
+    document_fingerprint_impl(&path)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn watch_document(
+    watcher: State<'_, DocumentWatcher>,
+    path: Option<String>,
+    known_token: Option<String>,
+) -> Result<(), CommandError> {
+    let target = path
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    watcher.set_target(target, known_token);
+    Ok(())
 }

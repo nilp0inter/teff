@@ -222,4 +222,66 @@ describe("Teff decoration builder", () => {
       expect(decoration.to).toBeLessThanOrEqual(1 + body.length);
     }
   });
+
+  it("positions source-mode proposals using discussion.anchor.marker_endpoint when proposal version endpoint is 0", () => {
+    const body = "Hello brave world\n";
+    const discussion = discussionOf(DISCUSSION_ID, anchorAt(11, 5), {
+      occurrence: "0190a5e0-0000-7000-8000-0000000000c1",
+      proposals: [
+        proposalOf(
+          PROPOSAL_ID,
+          DISCUSSION_ID,
+          "0190a5e0-0000-7000-8000-0000000000c1",
+          anchorAt(0, 5),
+          "bold",
+        ),
+        proposalOf(
+          ACCEPTED_ID,
+          DISCUSSION_ID,
+          "0190a5e0-0000-7000-8000-0000000000ff",
+          anchorAt(0, 5),
+          "stale-occurrence",
+        ),
+      ],
+    });
+    const decorations = buildDecorationSet(
+      bodyToDoc(body),
+      documentOf(body, [discussion]),
+      null,
+    ).find();
+    const suggestions = decorations.filter(
+      (decoration) => decorationSpec(decoration).kind === "suggestion",
+    );
+    expect(suggestions).toHaveLength(1);
+    expect(suggestions[0]?.from).toBe(7);
+    expect(suggestions[0]?.to).toBe(12);
+    const insWidgets = decorations.filter(
+      (decoration) => decorationSpec(decoration).kind === "suggestion-ins",
+    );
+    expect(insWidgets).toHaveLength(1);
+    expect(insWidgets[0]?.from).toBe(12);
+  });
+
+  it("renders live draft suggestion deletion and insertion decorations in source mode", () => {
+    const body = "# Heading\n\nHello brave world\n";
+    const start = body.indexOf("brave");
+    const end = start + "brave".length;
+    const decorations = buildDecorationSet(
+      bodyToDoc(body),
+      documentOf(body, []),
+      null,
+      { range: { start, end }, replacement: "bold" },
+    ).find();
+    const draftDel = decorations.filter(
+      (decoration) => decorationSpec(decoration).kind === "draft-del",
+    );
+    const draftIns = decorations.filter(
+      (decoration) => decorationSpec(decoration).kind === "draft-ins",
+    );
+    expect(draftDel).toHaveLength(1);
+    expect(draftDel[0]?.from).toBe(1 + start);
+    expect(draftDel[0]?.to).toBe(1 + end);
+    expect(draftIns).toHaveLength(1);
+    expect(draftIns[0]?.from).toBe(1 + end);
+  });
 });

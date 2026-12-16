@@ -1,18 +1,14 @@
-// Rendered WYSIWYG support built on prosemirror-markdown's parser,
-// serializer, and CommonMark schema. The accepted Markdown body B is the
-// single source of truth: anchors map through deterministic text/source
-// offsets, and rendered transactions are converted into ordered UTF-8 byte
-// edits against the exact source body without touching Teff markers.
+// Rendered WYSIWYG support built on GFM-extended prosemirror-markdown. The
+// accepted Markdown body B is the single source of truth: anchors map through
+// deterministic UTF-8 source byte offsets, and rendered transactions are
+// converted into ordered UTF-8 byte edits against the exact source body
+// without touching Teff markers.
 
 import { type Attrs, type Node as ProseMirrorNode } from "prosemirror-model";
-import {
-  defaultMarkdownParser,
-  defaultMarkdownSerializer,
-  schema as renderedSchema,
-} from "prosemirror-markdown";
 
 import type { AnchorView, BodyEdit } from "../api/types";
 import { computeBodyEdits } from "./edits";
+import { GFM_PARSER, GFM_SCHEMA, GFM_SERIALIZER } from "./gfm";
 import {
   anchorRangeBytes,
   encodeUtf8,
@@ -21,7 +17,14 @@ import {
   type ByteRange,
 } from "./offsets";
 
-export const RENDERED_SCHEMA = renderedSchema;
+export const RENDERED_SCHEMA = GFM_SCHEMA;
+
+export interface OutlineHeading {
+  id: string;
+  level: number;
+  text: string;
+  pos: number;
+}
 
 export type RenderedAnchorResolution =
   | { status: "resolved"; from: number; to: number; text: string }
@@ -74,11 +77,32 @@ function markKeyFor(node: ProseMirrorNode): string {
 }
 
 export function parseRenderedMarkdown(body: string): ProseMirrorNode {
-  return defaultMarkdownParser.parse(body);
+  return GFM_PARSER.parse(body);
 }
 
 export function serializeRenderedMarkdown(doc: ProseMirrorNode): string {
-  return defaultMarkdownSerializer.serialize(doc);
+  return GFM_SERIALIZER.serialize(doc);
+}
+
+export function extractOutline(doc: ProseMirrorNode): OutlineHeading[] {
+  const headings: OutlineHeading[] = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name === "heading") {
+      const text = node.textContent.trim();
+      const level = Number(node.attrs["level"] ?? 1);
+      if (text.length > 0) {
+        headings.push({
+          id: `heading-${pos}`,
+          level,
+          text,
+          pos,
+        });
+      }
+      return false;
+    }
+    return true;
+  });
+  return headings;
 }
 
 function collectTextTokens(doc: ProseMirrorNode): BaseRenderedToken[] {
@@ -205,6 +229,22 @@ export function renderedSelectionToBytes(
     return { start: startByte, end: endByte };
   }
   if (from !== to) return null;
+  // Exact match at the start of a rendered character.
+  for (const token of map.chars) {
+    if (token.sourceStart >= 0 && token.pos === from) {
+      const byte = utf16OffsetToUtf8(map.body, token.sourceStart);
+      return byte === null ? null : { start: byte, end: byte };
+    }
+  }
+  // Exact match at the end of a rendered character (e.g. end of a paragraph).
+  for (let index = map.chars.length - 1; index >= 0; index -= 1) {
+    const token = map.chars[index]!;
+    if (token.sourceStart >= 0 && token.pos + 1 === from) {
+      const byte = utf16OffsetToUtf8(map.body, token.sourceEnd);
+      return byte === null ? null : { start: byte, end: byte };
+    }
+  }
+  // Fallback for empty blocks: snap to nearest mapped neighbor.
   for (const token of map.chars) {
     if (token.sourceStart >= 0 && token.pos >= from) {
       const byte = utf16OffsetToUtf8(map.body, token.sourceStart);
@@ -232,12 +272,21 @@ export function renderedRangeForSourceBytes(
   }
   if (sourceStart === sourceEnd) {
     for (const token of map.chars) {
+      if (token.sourceStart >= 0 && sourceStart <= token.sourceStart) {
+        return { from: token.pos, to: token.pos };
+      }
       if (
         token.sourceStart >= 0 &&
-        sourceStart <= token.sourceStart &&
-        token.sourceStart <= sourceEnd
+        sourceStart > token.sourceStart &&
+        sourceStart <= token.sourceEnd
       ) {
-        return { from: token.pos, to: token.pos };
+        return { from: token.pos + 1, to: token.pos + 1 };
+      }
+    }
+    for (let index = map.chars.length - 1; index >= 0; index -= 1) {
+      const token = map.chars[index]!;
+      if (token.sourceStart >= 0 && sourceStart >= token.sourceEnd) {
+        return { from: token.pos + 1, to: token.pos + 1 };
       }
     }
     return null;
@@ -252,14 +301,6 @@ export function renderedRangeForSourceBytes(
   const first = covered[0]!;
   const last = covered[covered.length - 1]!;
   return { from: first.pos, to: last.pos + 1 };
-}
-
-function projectMarkdownFragment(fragment: string): string | null {
-  try {
-    return parseRenderedMarkdown(fragment).textContent;
-  } catch {
-    return null;
-  }
 }
 
 function unresolved(
@@ -283,47 +324,36 @@ export function resolveAnchorInRendered(
   if (sourceStart === null || sourceEnd === null || sourceStart > sourceEnd) {
     return unresolved("outside", "anchor range is not on UTF-8 boundaries");
   }
-  const fragment = map.body.slice(sourceStart, sourceEnd);
-  const projected = projectMarkdownFragment(fragment);
-  if (projected === null || projected.length === 0) {
+
+  // Zero-length insertion anchor (e.g., an insertion suggestion).
+  if (sourceStart === sourceEnd) {
+    const pos = renderedRangeForSourceBytes(map, range);
+    if (pos === null) {
+      return unresolved("unmapped", "insertion anchor has no rendered position");
+    }
+    return { status: "resolved", from: pos.from, to: pos.to, text: "" };
+  }
+
+  // Map directly through the exact source-byte correspondence table so
+  // repeated phrases in the document resolve to their exact occurrence.
+  const covered = map.chars.filter(
+    (token) =>
+      token.sourceStart >= 0 &&
+      token.sourceEnd > sourceStart &&
+      token.sourceStart < sourceEnd,
+  );
+  if (covered.length === 0) {
     return unresolved("unmapped", "anchor fragment has no rendered text");
   }
-  const linear = map.chars.map((token) => token.char).join("");
-  const occurrences: number[] = [];
-  let searchFrom = 0;
-  let found = linear.indexOf(projected, searchFrom);
-  while (found !== -1) {
-    occurrences.push(found);
-    if (occurrences.length > 1) break;
-    searchFrom = found + 1;
-    found = linear.indexOf(projected, searchFrom);
-  }
-  if (occurrences.length === 0) {
-    return unresolved(
-      "unmapped",
-      `anchor text ${JSON.stringify(projected)} does not occur in the rendered document`,
-    );
-  }
-  if (occurrences.length > 1) {
-    return unresolved(
-      "ambiguous",
-      `anchor text ${JSON.stringify(projected)} occurs more than once in the rendered document`,
-    );
-  }
-  const start = occurrences[0]!;
-  const end = start + projected.length;
-  if (start < 0 || end > map.chars.length) {
-    return unresolved("unmapped", "anchor maps outside the rendered text");
-  }
-  const first = map.chars[start]!;
-  const last = map.chars[end - 1]!;
-  if (first.context !== last.context) {
-    return unresolved(
-      "ambiguous",
-      "anchor spans multiple rendered block elements and cannot be attached uniquely",
-    );
-  }
-  return { status: "resolved", from: first.pos, to: last.pos + 1, text: projected };
+  const first = covered[0]!;
+  const last = covered[covered.length - 1]!;
+  const text = covered.map((token) => token.char).join("");
+  return {
+    status: "resolved",
+    from: first.pos,
+    to: last.pos + 1,
+    text,
+  };
 }
 
 function renderedStructureSignature(doc: ProseMirrorNode): string {
@@ -356,9 +386,7 @@ function collectTopLevelBlocks(doc: ProseMirrorNode): ProseMirrorNode[] {
 
 function serializeBlocks(blocks: ProseMirrorNode[]): string[] {
   return blocks.map((block) =>
-    defaultMarkdownSerializer.serialize(
-      renderedSchema.node("doc", null, [block]),
-    ),
+    GFM_SERIALIZER.serialize(GFM_SCHEMA.node("doc", null, [block])),
   );
 }
 
@@ -411,12 +439,8 @@ function tokenEqual(left: BaseRenderedToken, right: BaseRenderedToken): boolean 
 
 function escapeInlineMarkdown(text: string): string {
   if (text.length === 0) return "";
-  const paragraph = renderedSchema.node("paragraph", null, [
-    renderedSchema.text(text),
-  ]);
-  return defaultMarkdownSerializer.serialize(
-    renderedSchema.node("doc", null, [paragraph]),
-  );
+  const paragraph = GFM_SCHEMA.node("paragraph", null, [GFM_SCHEMA.text(text)]);
+  return GFM_SERIALIZER.serialize(GFM_SCHEMA.node("doc", null, [paragraph]));
 }
 
 function isCodeLike(context: string, marks: string): boolean {
@@ -546,7 +570,7 @@ interface TokenGroup {
 
 function topLevelTokenGroups(body: string): TokenGroup[] | null {
   const tokens: Array<{ type: string; map: [number, number] | null }> =
-    defaultMarkdownParser.tokenizer.parse(body, {});
+    GFM_PARSER.tokenizer.parse(body, {});
   const groups: TokenGroup[] = [];
   const stack: TokenGroup[] = [];
   let depth = 0;
@@ -670,9 +694,7 @@ function tryBlockPath(
   const replacement =
     newMiddle.length === 0
       ? ""
-      : defaultMarkdownSerializer.serialize(
-          renderedSchema.node("doc", null, newMiddle),
-        );
+      : GFM_SERIALIZER.serialize(GFM_SCHEMA.node("doc", null, newMiddle));
   let sourceStart: number;
   let sourceEnd: number;
   let inserted = replacement;

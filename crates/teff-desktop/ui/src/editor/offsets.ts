@@ -1,7 +1,7 @@
 // Exact conversions between JavaScript UTF-16 string offsets, UTF-8 byte
 // offsets used by Teff anchors/BodyEdit, and ProseMirror document positions.
 
-import type { AnchorView } from "../api/types";
+import type { AnchorView, DiscussionView, ProposalView } from "../api/types";
 
 export interface ByteRange {
   start: number;
@@ -148,4 +148,37 @@ export function bodyFragmentFromAnchor(body: string, anchor: AnchorView): string
   } catch {
     return null;
   }
+}
+
+/**
+ * Matches teff-core's `apply_accepted_effect` idempotency condition: an
+ * accepted proposal is already applied when the discussion's live synced
+ * anchor matches the proposal's exact effect bytes.
+ */
+export function isProposalApplied(
+  body: string,
+  discussion: DiscussionView,
+  proposal: ProposalView,
+  bodyBytes?: Uint8Array,
+): boolean {
+  if (
+    proposal.verdict !== "accepted" ||
+    proposal.version.occurrence !== discussion.occurrence ||
+    !discussion.synced
+  ) {
+    return false;
+  }
+  const bytes = bodyBytes ?? encodeUtf8(body);
+  const effectBytes = encodeUtf8(proposal.version.effect);
+  if (discussion.anchor.byte_length !== effectBytes.length) {
+    return false;
+  }
+  const range = anchorRangeBytes(discussion.anchor, bytes);
+  if (range === null) return false;
+  for (let i = 0; i < effectBytes.length; i += 1) {
+    if (bytes[range.start + i] !== effectBytes[i]) {
+      return false;
+    }
+  }
+  return true;
 }

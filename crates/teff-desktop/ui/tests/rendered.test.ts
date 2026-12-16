@@ -288,21 +288,18 @@ describe("rendered source mapping and decorations", () => {
     expect(result.unresolvedDiscussions).toEqual([]);
     expect(result.unresolvedProposals).toEqual([]);
     const decorations = result.decorations.find();
-    const discussionDecoration = decorations.find(
-      (decoration) => decorationSpec(decoration).kind === "discussion",
-    );
-    expect(discussionDecoration?.from).toBe(braveRange.from);
-    expect(discussionDecoration?.to).toBe(braveRange.to);
-    const pin = decorations.find(
-      (decoration) => decorationSpec(decoration).kind === "discussion-pin",
-    );
-    expect(pin?.from).toBe(braveRange.to);
-    expect(pin?.to).toBe(braveRange.to);
+    // Active pending suggestions render inline strikethrough + green insertion
+    // directly without duplicating a separate comment highlight or inline pin.
     const suggestion = decorations.find(
       (decoration) => decorationSpec(decoration).kind === "suggestion",
     );
     expect(suggestion?.from).toBe(braveRange.from);
     expect(suggestion?.to).toBe(braveRange.to);
+    const suggestionIns = decorations.find(
+      (decoration) => decorationSpec(decoration).kind === "suggestion-ins",
+    );
+    expect(suggestionIns?.from).toBe(braveRange.to);
+    expect(suggestionIns?.to).toBe(braveRange.to);
   });
 
   it("maps a rendered selection across emphasis markup to a source anchor", () => {
@@ -326,43 +323,43 @@ describe("rendered source mapping and decorations", () => {
     }
   });
 
-  it("marks ambiguous duplicate-text anchors unresolved instead of silently attaching", () => {
+  it("resolves duplicate-text anchors to their exact byte occurrence in rendered view", () => {
     const source = "same word and same word\n";
     const doc = parseRenderedMarkdown(source);
     const map = buildRenderedSourceMap(source, doc);
-    const anchor = anchorForText(source, "same", 0);
-    const resolution = resolveAnchorInRendered(map, anchor);
-    expect(resolution.status).toBe("unresolved");
-    if (resolution.status === "unresolved") {
-      expect(resolution.reason).toBe("ambiguous");
+    const firstAnchor = anchorForText(source, "same", 0);
+    const secondAnchor = anchorForText(source, "same", 1);
+    const firstRes = resolveAnchorInRendered(map, firstAnchor);
+    const secondRes = resolveAnchorInRendered(map, secondAnchor);
+    expect(firstRes.status).toBe("resolved");
+    expect(secondRes.status).toBe("resolved");
+    if (firstRes.status === "resolved" && secondRes.status === "resolved") {
+      expect(firstRes.from).toBe(1);
+      expect(firstRes.to).toBe(5);
+      expect(secondRes.from).toBe(15);
+      expect(secondRes.to).toBe(19);
     }
-    const discussion = discussionOf(DISCUSSION_ID, anchor, {
+
+    const discussion = discussionOf(DISCUSSION_ID, secondAnchor, {
       proposals: [
         proposalOf(
           PROPOSAL_ID,
           DISCUSSION_ID,
           OCCURRENCE_ID,
-          anchor,
+          secondAnchor,
           "replacement",
         ),
       ],
     });
     const view = documentOf(source, [discussion]);
     const rendered = buildRenderedDecorationSet(doc, map, view, null);
-    expect(rendered.unresolvedDiscussions).toEqual([DISCUSSION_ID]);
-    expect(rendered.unresolvedProposals).toEqual([PROPOSAL_ID]);
-    expect(
-      rendered.decorations
-        .find()
-        .filter((decoration) => {
-          const kind = decorationSpec(decoration).kind;
-          return (
-            kind === "discussion" ||
-            kind === "discussion-pin" ||
-            kind === "suggestion"
-          );
-        }),
-    ).toEqual([]);
+    expect(rendered.unresolvedDiscussions).toEqual([]);
+    expect(rendered.unresolvedProposals).toEqual([]);
+    const suggestion = rendered.decorations
+      .find()
+      .find((decoration) => decorationSpec(decoration).kind === "suggestion");
+    expect(suggestion?.from).toBe(15);
+    expect(suggestion?.to).toBe(19);
 
     // Source mode still maps the exact byte range and shows the anchor.
     const sourceDecorations = buildDecorationSet(
@@ -373,9 +370,44 @@ describe("rendered source mapping and decorations", () => {
     const sourceDiscussion = sourceDecorations.find(
       (decoration) => decorationSpec(decoration).kind === "discussion",
     );
-    expect(sourceDiscussion?.from).toBe(1);
-    expect(sourceDiscussion?.to).toBe(5);
-    expect(selectedSourceSlice(source, anchor)).toBe("same");
+    expect(sourceDiscussion?.from).toBe(15);
+    expect(sourceDiscussion?.to).toBe(19);
+
+    // Anchors pointing exclusively to raw Markdown syntax remain unmapped.
+    const rawSyntaxAnchor = anchorForSourceRange("**bold**\n", 0, 2);
+    const boldMap = buildRenderedSourceMap(
+      "**bold**\n",
+      parseRenderedMarkdown("**bold**\n"),
+    );
+    expect(resolveAnchorInRendered(boldMap, rawSyntaxAnchor).status).toBe(
+      "unresolved",
+    );
+    expect(selectedSourceSlice(source, secondAnchor)).toBe("same");
+  });
+
+  it("supports GFM strikethrough, task lists, and tables with round-trip serialization", () => {
+    const gfm = [
+      "# Project Plan",
+      "",
+      "~~legacy~~ **modern**",
+      "",
+      "* [x] Finish core",
+      "* [ ] Polish UI",
+      "",
+      "| Area | Status |",
+      "| --- | --- |",
+      "| Editor | Ready |",
+      "",
+    ].join("\n");
+    const doc = parseRenderedMarkdown(gfm);
+    const serialized = serializeRenderedMarkdown(doc);
+    expect(serialized).toContain("~~legacy~~");
+    expect(serialized).toContain("[x] Finish core");
+    expect(serialized).toContain("[ ] Polish UI");
+    expect(serialized).toContain("| Area | Status |");
+    expect(serialized).toContain("| Editor | Ready |");
+    const reparsed = parseRenderedMarkdown(serialized);
+    expect(reparsed.eq(doc)).toBe(true);
   });
 });
 
@@ -673,5 +705,172 @@ describe("rendered schema export", () => {
   it("exposes CommonMark nodes and marks", () => {
     expect(RENDERED_SCHEMA.nodes.heading).toBeDefined();
     expect(RENDERED_SCHEMA.marks.strong).toBeDefined();
+  });
+});
+
+describe("inline suggestion anchor resolution", () => {
+  it("anchors persisted proposals at discussion.anchor.marker_endpoint when version.anchor.marker_endpoint is 0", () => {
+    const body = "# Title\n\nFirst paragraph.\n\nSecond paragraph.\n";
+    const doc = parseRenderedMarkdown(body);
+    const map = buildRenderedSourceMap(body, doc);
+
+    // Zero-length insertion after "Second" in paragraph 2.
+    const secondRange = findTextRange(doc, "Second");
+    const insertByte = encodeUtf8(body.slice(0, body.indexOf("Second") + "Second".length)).length;
+    const insertDiscussion = discussionOf(
+      DISCUSSION_ID,
+      { marker_endpoint: insertByte, byte_length: 0, expected_sha1: "0".repeat(40) },
+      {
+        occurrence: OCCURRENCE_ID,
+        proposals: [
+          proposalOf(
+            PROPOSAL_ID,
+            DISCUSSION_ID,
+            OCCURRENCE_ID,
+            { marker_endpoint: 0, byte_length: 0, expected_sha1: "0".repeat(40) },
+            " updated",
+          ),
+        ],
+      },
+    );
+
+    const renderedResult = buildRenderedDecorationSet(
+      doc,
+      map,
+      documentOf(body, [insertDiscussion]),
+      null,
+    );
+    expect(renderedResult.unresolvedProposals).toEqual([]);
+    const insWidgets = renderedResult.decorations
+      .find()
+      .filter((d) => decorationSpec(d).kind === "suggestion-ins");
+    expect(insWidgets).toHaveLength(1);
+    expect(insWidgets[0]?.from).toBe(secondRange.to);
+    expect(insWidgets[0]?.to).toBe(secondRange.to);
+    expect(insWidgets[0]?.from).toBeGreaterThan(1);
+
+    // Replacement on "First" with version.anchor.marker_endpoint === 0.
+    const firstRange = findTextRange(doc, "First");
+    const firstAnchor = anchorForText(body, "First");
+    const replaceDiscussion = discussionOf(
+      DISCUSSION_ID,
+      firstAnchor,
+      {
+        occurrence: OCCURRENCE_ID,
+        proposals: [
+          proposalOf(
+            PROPOSAL_ID,
+            DISCUSSION_ID,
+            OCCURRENCE_ID,
+            {
+              marker_endpoint: 0,
+              byte_length: firstAnchor.byte_length,
+              expected_sha1: firstAnchor.expected_sha1,
+            },
+            "Initial",
+          ),
+        ],
+      },
+    );
+    const replaceResult = buildRenderedDecorationSet(
+      doc,
+      map,
+      documentOf(body, [replaceDiscussion]),
+      null,
+    );
+    expect(replaceResult.unresolvedProposals).toEqual([]);
+    const delInline = replaceResult.decorations
+      .find()
+      .filter((d) => decorationSpec(d).kind === "suggestion");
+    const repWidget = replaceResult.decorations
+      .find()
+      .filter((d) => decorationSpec(d).kind === "suggestion-ins");
+    expect(delInline).toHaveLength(1);
+    expect(delInline[0]?.from).toBe(firstRange.from);
+    expect(delInline[0]?.to).toBe(firstRange.to);
+    expect(repWidget).toHaveLength(1);
+    expect(repWidget[0]?.from).toBe(firstRange.to);
+  });
+
+  it("maps a collapsed caret at the end of a paragraph to that paragraph end, not the next paragraph start", () => {
+    const body = "Hello\n\nWorld\n";
+    const doc = parseRenderedMarkdown(body);
+    const map = buildRenderedSourceMap(body, doc);
+    const helloRange = findTextRange(doc, "Hello");
+    const bytes = renderedSelectionToBytes(map, helloRange.to, helloRange.to);
+    expect(bytes).toEqual({ start: 5, end: 5 });
+  });
+
+  it("does not render red deletion boxes or duplicate insertions after an accepted suggestion is applied", () => {
+    // Post-apply state of deleting "like " from "And I don't like this\n":
+    // discussion.anchor is now { marker_endpoint: 12, byte_length: 0 } while
+    // proposal.version.anchor still records pre-apply byte_length: 5.
+    const bodyAfterDelete = "And I don't this\n";
+    const doc = parseRenderedMarkdown(bodyAfterDelete);
+    const map = buildRenderedSourceMap(bodyAfterDelete, doc);
+    const appliedDelete = discussionOf(
+      DISCUSSION_ID,
+      { marker_endpoint: 12, byte_length: 0, expected_sha1: "0".repeat(40) },
+      {
+        occurrence: OCCURRENCE_ID,
+        synced: true,
+        thread_status: "open",
+        proposals: [
+          proposalOf(
+            PROPOSAL_ID,
+            DISCUSSION_ID,
+            OCCURRENCE_ID,
+            { marker_endpoint: 0, byte_length: 5, expected_sha1: "0".repeat(40) },
+            "",
+            { verdict: "accepted", accept_contributors: ["alice"] },
+          ),
+        ],
+      },
+    );
+
+    const result = buildRenderedDecorationSet(
+      doc,
+      map,
+      documentOf(bodyAfterDelete, [appliedDelete]),
+      DISCUSSION_ID,
+    );
+    const suggestionDecos = result.decorations
+      .find()
+      .filter((d) => decorationSpec(d).kind.startsWith("suggestion"));
+    expect(suggestionDecos).toEqual([]);
+
+    // Post-apply state of replacing "old" with "new":
+    const bodyAfterReplace = "Hello new world\n";
+    const repDoc = parseRenderedMarkdown(bodyAfterReplace);
+    const repMap = buildRenderedSourceMap(bodyAfterReplace, repDoc);
+    const appliedReplace = discussionOf(
+      DISCUSSION_ID,
+      anchorForText(bodyAfterReplace, "new"),
+      {
+        occurrence: OCCURRENCE_ID,
+        synced: true,
+        thread_status: "open",
+        proposals: [
+          proposalOf(
+            PROPOSAL_ID,
+            DISCUSSION_ID,
+            OCCURRENCE_ID,
+            { marker_endpoint: 0, byte_length: 3, expected_sha1: "0".repeat(40) },
+            "new",
+            { verdict: "accepted", accept_contributors: ["alice"] },
+          ),
+        ],
+      },
+    );
+    const repResult = buildRenderedDecorationSet(
+      repDoc,
+      repMap,
+      documentOf(bodyAfterReplace, [appliedReplace]),
+      DISCUSSION_ID,
+    );
+    const repSuggestionDecos = repResult.decorations
+      .find()
+      .filter((d) => decorationSpec(d).kind.startsWith("suggestion"));
+    expect(repSuggestionDecos).toEqual([]);
   });
 });

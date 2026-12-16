@@ -16,8 +16,13 @@ tauri-build.workspace = true
 [dependencies]
 serde.workspace = true
 tauri.workspace = true
+tauri-plugin-dialog.workspace = true
 teff-service = { path = "../teff-service" }
 teff-git = { path = "../teff-git" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk.workspace = true
+gdk.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

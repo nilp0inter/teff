@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use teff_desktop_lib::{
-    CommandError, add_comment, add_suggestion, apply_accepted, decide, direct_edit,
-    git_commit_signed, git_push_main, git_repo_root, git_status, open_document, reattach,
-    recover_document, reload_document, reply, resolve_semantic_conflicts, semantic_merge, suggest,
+    CommandError, add_comment, add_suggestion, apply_accepted, create_directory, create_document,
+    decide, direct_edit, document_fingerprint, git_commit_signed, git_push_main,
+    git_recent_commits, git_remotes, git_repo_root, git_status, git_user_identity,
+    list_workspace_files, open_document, reattach, recover_document, reload_document,
+    rename_document, reply, resolve_semantic_conflicts, semantic_merge, suggest,
 };
 use teff_service::{
     AddCommentRequest, AddSuggestionRequest, ApplyAcceptedRequest, BodyConflictResolution,
@@ -793,4 +795,101 @@ fn semantic_merge_and_resolve_commands_complete_one_signed_merge() {
             .expect("status")
             .clean
     );
+}
+
+#[test]
+fn workspace_commands_list_create_rename_fingerprint_and_git_metadata() {
+    let dir = TempDir::new().expect("tempdir");
+    let (repo, _key, _allowed) = init_signed_repo(&dir, "workspace");
+    let remote = init_bare_remote(&dir, "origin.git");
+    git_ok(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+
+    let sub_dir =
+        create_directory(repo.join("docs/specs").display().to_string()).expect("create directory");
+    assert!(Path::new(&sub_dir).is_dir());
+
+    let doc_path = repo.join("docs/specs/design.md");
+    let created = create_document(doc_path.display().to_string(), None).expect("create doc");
+    assert!(created.valid);
+    assert!(created.body.starts_with("# design"));
+
+    // Refuses overwrite
+    let duplicate = create_document(doc_path.display().to_string(), Some("x".to_owned()))
+        .expect_err("duplicate must fail");
+    assert_eq!(duplicate.code, "io_error");
+
+    // Add a comment and verify listing counts it
+    let commented = add_comment(
+        doc_path.display().to_string(),
+        created.content_token.clone(),
+        AddCommentRequest {
+            actor: "alice".to_owned(),
+            start: 2,
+            end: 8,
+            text: "Looks good".to_owned(),
+        },
+    )
+    .expect("add comment");
+
+    let listing = list_workspace_files(repo.display().to_string()).expect("list workspace");
+    assert!(listing.repo_root.is_some());
+    let file_entry = listing
+        .entries
+        .iter()
+        .find(|entry| entry.relative_path == "docs/specs/design.md")
+        .expect("find design.md");
+    assert!(!file_entry.is_dir);
+    assert_eq!(file_entry.open_discussions, 1);
+    assert!(file_entry.valid);
+
+    let fp = document_fingerprint(doc_path.display().to_string()).expect("fingerprint");
+    assert_eq!(fp.content_token, commented.content_token.as_str());
+
+    let identity = git_user_identity(Some(repo.display().to_string())).expect("identity");
+    assert_eq!(identity.name.as_deref(), Some("Teff Desktop Test"));
+    assert_eq!(identity.email.as_deref(), Some("teff-desktop@example.com"));
+
+    let remotes = git_remotes(repo.display().to_string()).expect("remotes");
+    assert_eq!(remotes, vec!["origin".to_owned()]);
+
+    // Unborn repo returns empty commits cleanly
+    let unborn_commits =
+        git_recent_commits(repo.display().to_string(), None, Some(10)).expect("unborn commits");
+    assert!(unborn_commits.is_empty());
+
+    // Commit and check recent commits
+    let commit = git_commit_signed(
+        repo.display().to_string(),
+        GitCommitRequest {
+            expected_head: None,
+            message: "Initial spec".to_owned(),
+            documents: vec![DocumentToken {
+                path: "docs/specs/design.md".to_owned(),
+                content_token: commented.content_token,
+            }],
+        },
+    )
+    .expect("commit");
+    let commits = git_recent_commits(
+        repo.display().to_string(),
+        Some("docs/specs/design.md".to_owned()),
+        Some(5),
+    )
+    .expect("recent commits");
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].sha, commit.commit);
+    assert_eq!(commits[0].subject, "Initial spec");
+
+    let renamed = rename_document(
+        doc_path.display().to_string(),
+        repo.join("docs/specs/architecture.md")
+            .display()
+            .to_string(),
+    )
+    .expect("rename");
+    assert!(Path::new(&renamed).exists());
+    assert!(!doc_path.exists());
 }

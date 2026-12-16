@@ -1,7 +1,9 @@
 // Dual-mode ProseMirror editor over the accepted Markdown body B.
-// - rendered: WYSIWYG CommonMark editing via prosemirror-markdown; edits are
-//   converted back into source-preserving ordered byte edits.
+// - rendered: WYSIWYG GFM editing (headings, lists, task lists, tables,
+//   strikethrough, code blocks, links, input rules) mapped to source-preserving
+//   ordered byte edits.
 // - source: exact single-textblock editor preserving every body byte.
+// Supports three Google Docs interaction modes: editing, suggesting, viewing.
 
 import {
   baseKeymap,
@@ -12,8 +14,16 @@ import {
   toggleMark as toggleMarkCommand,
   wrapIn,
 } from "prosemirror-commands";
+import { gapCursor } from "prosemirror-gapcursor";
 import { history, redo, undo } from "prosemirror-history";
+import {
+  InputRule,
+  inputRules,
+  textblockTypeInputRule,
+  wrappingInputRule,
+} from "prosemirror-inputrules";
 import { keymap } from "prosemirror-keymap";
+import type { Attrs, Node as ProseMirrorNode } from "prosemirror-model";
 import {
   liftListItem,
   sinkListItem,
@@ -28,8 +38,17 @@ import {
   type Plugin,
   type Transaction,
 } from "prosemirror-state";
-import type { Attrs } from "prosemirror-model";
-import { DecorationSet, EditorView } from "prosemirror-view";
+import {
+  addColumnAfter,
+  addRowAfter,
+  deleteColumn,
+  deleteRow,
+  deleteTable,
+  goToNextCell,
+  isInTable,
+  tableEditing,
+} from "prosemirror-tables";
+import { DecorationSet, EditorView, type NodeView } from "prosemirror-view";
 
 import type { AnchorView, DocumentView } from "../api/types";
 import {
@@ -37,10 +56,14 @@ import {
   buildRenderedDecorationSet,
   createDecorationPlugin,
   decorationPluginKey,
+  type DraftSuggestionPreview,
 } from "./decorations";
+import { computeBodyEdits } from "./edits";
 import {
   anchorRangeBytes,
+  decodeUtf8,
   encodeUtf8,
+  utf16OffsetToUtf8,
   utf16SelectionToBytes,
   utf8OffsetToUtf16,
   type ByteRange,
@@ -49,20 +72,75 @@ import {
   RENDERED_SCHEMA,
   buildRenderedSourceMap,
   convertRenderedChange,
+  extractOutline,
   parseRenderedMarkdown,
   renderedRangeForSourceBytes,
   renderedSelectionToBytes,
   resolveAnchorInRendered,
+  type OutlineHeading,
   type RenderedSourceMap,
 } from "./rendered";
 import { bodyToDoc, docToBody } from "./schema";
 
 export type EditorSurfaceMode = "rendered" | "source";
+export type InteractionMode = "editing" | "suggesting" | "viewing";
 
 export interface UnresolvedAnchors {
   discussions: string[];
   proposals: string[];
 }
+
+export interface EditorFormatState {
+  strong: boolean;
+  em: boolean;
+  strikethrough: boolean;
+  code: boolean;
+  linkHref: string | null;
+  blockType: "paragraph" | "heading" | "code_block" | "other";
+  headingLevel: number | null;
+  bulletList: boolean;
+  orderedList: boolean;
+  taskList: boolean;
+  blockquote: boolean;
+  inTable: boolean;
+  codeLanguage: string;
+}
+
+export interface SuggestedEditCapture {
+  range: ByteRange;
+  originalText: string;
+  replacement: string;
+}
+
+export interface SelectionScreenRect {
+  top: number;
+  left: number;
+  bottom: number;
+  right: number;
+  width: number;
+  height: number;
+}
+
+export interface SearchMatch {
+  from: number;
+  to: number;
+}
+
+const DEFAULT_FORMAT_STATE: EditorFormatState = {
+  strong: false,
+  em: false,
+  strikethrough: false,
+  code: false,
+  linkHref: null,
+  blockType: "paragraph",
+  headingLevel: null,
+  bulletList: false,
+  orderedList: false,
+  taskList: false,
+  blockquote: false,
+  inTable: false,
+  codeLanguage: "",
+};
 
 const insertNewline: Command = (state, dispatch) => {
   const { from, to } = state.selection;
@@ -103,37 +181,286 @@ function listItemType() {
   return RENDERED_SCHEMA.nodes.list_item;
 }
 
+function buildMarkdownInputRules(): Plugin {
+  const rules: InputRule[] = [];
+
+  const heading = RENDERED_SCHEMA.nodes.heading;
+  if (heading !== undefined) {
+    rules.push(
+      textblockTypeInputRule(/^(#{1,6})\s$/, heading, (match) => ({
+        level: match[1]?.length ?? 1,
+      })),
+    );
+  }
+
+  const blockquote = RENDERED_SCHEMA.nodes.blockquote;
+  if (blockquote !== undefined) {
+    rules.push(wrappingInputRule(/^\s*>\s$/, blockquote));
+  }
+
+  const orderedList = RENDERED_SCHEMA.nodes.ordered_list;
+  if (orderedList !== undefined) {
+    rules.push(
+      wrappingInputRule(
+        /^(\d+)\.\s$/,
+        orderedList,
+        (match) => ({ order: Number(match[1] ?? "1") }),
+        (match, node) =>
+          node.childCount + Number(node.attrs["order"] ?? 1) ===
+          Number(match[1] ?? "1"),
+      ),
+    );
+  }
+
+  const bulletList = RENDERED_SCHEMA.nodes.bullet_list;
+  if (bulletList !== undefined) {
+    rules.push(wrappingInputRule(/^\s*([-+*])\s$/, bulletList));
+  }
+
+  const codeBlock = RENDERED_SCHEMA.nodes.code_block;
+  if (codeBlock !== undefined) {
+    rules.push(
+      textblockTypeInputRule(/^```([a-zA-Z0-9_-]*)\s$/, codeBlock, (match) => ({
+        params: match[1] ?? "",
+      })),
+    );
+  }
+
+  const hr = RENDERED_SCHEMA.nodes.horizontal_rule;
+  if (hr !== undefined) {
+    rules.push(
+      new InputRule(/^---\s$/, (state, _match, start, end) => {
+        const tr = state.tr.replaceWith(start - 1, end, hr.create());
+        return tr;
+      }),
+    );
+  }
+
+  // Convert `[ ] ` or `[x] ` at the start of a list item into a task item.
+  const listItem = listItemType();
+  if (listItem !== undefined) {
+    rules.push(
+      new InputRule(/^\[([ xX])\]\s$/, (state, match, start, end) => {
+        const $pos = state.doc.resolve(start);
+        for (let depth = $pos.depth; depth > 0; depth -= 1) {
+          const node = $pos.node(depth);
+          if (node.type === listItem) {
+            const itemPos = $pos.before(depth);
+            const checked = (match[1] ?? " ").toLowerCase() === "x";
+            const tr = state.tr
+              .delete(start, end)
+              .setNodeMarkup(itemPos, undefined, {
+                ...node.attrs,
+                checked,
+              });
+            return tr;
+          }
+        }
+        return null;
+      }),
+    );
+  }
+
+  return inputRules({ rules });
+}
+
+class TaskListItemView implements NodeView {
+  dom: HTMLLIElement;
+  contentDOM: HTMLDivElement;
+  private checkbox: HTMLInputElement | null = null;
+  private node: ProseMirrorNode;
+  private readonly view: EditorView;
+  private readonly getPos: () => number | undefined;
+
+  constructor(
+    node: ProseMirrorNode,
+    view: EditorView,
+    getPos: () => number | undefined,
+  ) {
+    this.node = node;
+    this.view = view;
+    this.getPos = getPos;
+
+    this.dom = document.createElement("li");
+    this.contentDOM = document.createElement("div");
+    this.contentDOM.className = "teff-li-content";
+    this.syncStructure();
+  }
+
+  private syncStructure(): void {
+    const checked = this.node.attrs["checked"] as boolean | null;
+    if (checked === null) {
+      this.dom.className = "";
+      this.dom.removeAttribute("data-task-item");
+      this.dom.removeAttribute("data-checked");
+      if (this.checkbox !== null) {
+        this.checkbox.remove();
+        this.checkbox = null;
+      }
+      if (this.contentDOM.parentNode !== this.dom) {
+        this.dom.append(this.contentDOM);
+      }
+      return;
+    }
+
+    this.dom.className = "teff-task-item";
+    this.dom.setAttribute("data-task-item", "true");
+    this.dom.setAttribute("data-checked", String(checked));
+
+    if (this.checkbox === null) {
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.className = "teff-task-checkbox";
+      box.contentEditable = "false";
+      box.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+      });
+      box.addEventListener("change", () => {
+        const pos = this.getPos();
+        if (pos === undefined) return;
+        const current = this.view.state.doc.nodeAt(pos);
+        if (current === null) return;
+        const tr = this.view.state.tr.setNodeMarkup(pos, undefined, {
+          ...current.attrs,
+          checked: box.checked,
+        });
+        this.view.dispatch(tr);
+      });
+      this.checkbox = box;
+      this.dom.prepend(box);
+    }
+    this.checkbox.checked = checked;
+    if (this.contentDOM.parentNode !== this.dom) {
+      this.dom.append(this.contentDOM);
+    }
+  }
+
+  update(node: ProseMirrorNode): boolean {
+    if (node.type !== this.node.type) return false;
+    this.node = node;
+    this.syncStructure();
+    return true;
+  }
+
+  ignoreMutation(mutation: { type: string; target: Node }): boolean {
+    return (
+      this.checkbox !== null &&
+      (mutation.target === this.checkbox ||
+        this.checkbox.contains(mutation.target))
+    );
+  }
+}
+
+function sliceBodyBytes(body: string, start: number, end: number): string {
+  const bytes = encodeUtf8(body);
+  const safeStart = Math.max(0, Math.min(start, bytes.length));
+  const safeEnd = Math.max(safeStart, Math.min(end, bytes.length));
+  return decodeUtf8(bytes.slice(safeStart, safeEnd));
+}
+
+function prevCharByteOffset(body: string, byteOffset: number): number {
+  const utf16 = utf8OffsetToUtf16(body, byteOffset);
+  if (utf16 === null || utf16 <= 0) return 0;
+  let prev = utf16 - 1;
+  if (prev > 0) {
+    const code = body.charCodeAt(prev);
+    const high = body.charCodeAt(prev - 1);
+    if (code >= 0xdc00 && code <= 0xdfff && high >= 0xd800 && high <= 0xdbff) {
+      prev -= 1;
+    }
+  }
+  return utf16OffsetToUtf8(body, prev) ?? 0;
+}
+
+function nextCharByteOffset(body: string, byteOffset: number): number {
+  const totalBytes = encodeUtf8(body).length;
+  const utf16 = utf8OffsetToUtf16(body, byteOffset);
+  if (utf16 === null || utf16 >= body.length) return totalBytes;
+  let next = utf16 + 1;
+  if (next < body.length) {
+    const high = body.charCodeAt(utf16);
+    const low = body.charCodeAt(next);
+    if (high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) {
+      next += 1;
+    }
+  }
+  return utf16OffsetToUtf8(body, next) ?? totalBytes;
+}
+
+function popLastCodePoint(text: string): string {
+  if (text.length === 0) return "";
+  const chars = Array.from(text);
+  chars.pop();
+  return chars.join("");
+}
+
 export interface TeffEditorOptions {
   container: HTMLElement;
   initialBody: string;
   initialMode?: EditorSurfaceMode;
+  initialInteractionMode?: InteractionMode;
   onChange: (body: string) => void;
-  onSelectionChange: (range: ByteRange | null) => void;
+  onSelectionChange: (
+    range: ByteRange | null,
+    rect: SelectionScreenRect | null,
+  ) => void;
+  onFormatStateChange?: (state: EditorFormatState) => void;
+  onOutlineChange?: (headings: OutlineHeading[]) => void;
+  onSuggestEdit?: (capture: SuggestedEditCapture) => void;
+  onSuggestCommit?: (capture: SuggestedEditCapture) => void;
+  onSuggestCancel?: () => void;
+  onDiscussionClick?: (discussionId: string) => void;
   onMappingError?: (message: string) => void;
 }
 
 export class TeffEditor {
   view: EditorView;
   private mode: EditorSurfaceMode;
+  private interactionMode: InteractionMode;
   private sourceBody: string;
   private sourceMap: RenderedSourceMap | null = null;
   private editable = true;
   private suppressCallbacks = false;
   private lastDocumentView: DocumentView | null = null;
   private lastSelectedDiscussionId: string | null = null;
+  private draftSuggestion: DraftSuggestionPreview | null = null;
+  private inlineDraft: SuggestedEditCapture | null = null;
   private unresolved: UnresolvedAnchors = { discussions: [], proposals: [] };
   private readonly options: TeffEditorOptions;
 
   constructor(options: TeffEditorOptions) {
     this.options = options;
     this.mode = options.initialMode ?? "rendered";
+    this.interactionMode = options.initialInteractionMode ?? "editing";
     this.sourceBody = options.initialBody;
     const state = this.buildState(options.initialBody);
     this.view = this.createView(state);
+    this.emitOutline();
+    this.emitFormatState();
   }
 
   getMode(): EditorSurfaceMode {
     return this.mode;
+  }
+
+  getInteractionMode(): InteractionMode {
+    return this.interactionMode;
+  }
+
+  setInteractionMode(mode: InteractionMode): void {
+    if (this.interactionMode === mode) return;
+    if (this.interactionMode === "suggesting" && this.inlineDraft !== null) {
+      this.commitInlineSuggestDraft();
+    }
+    this.interactionMode = mode;
+    this.view.setProps({
+      editable: () => this.isViewEditable(),
+    });
+  }
+
+  private isViewEditable(): boolean {
+    if (!this.editable) return false;
+    return this.interactionMode !== "viewing";
   }
 
   private buildState(body: string): EditorState {
@@ -156,16 +483,47 @@ export class TeffEditor {
   private createView(state: EditorState): EditorView {
     return new EditorView(this.options.container, {
       state,
-      editable: () => this.editable,
+      editable: () => this.isViewEditable(),
       dispatchTransaction: (transaction) => this.dispatch(transaction),
+      handleTextInput: (_viewInstance, _from, _to, text) =>
+        this.handleSuggestTextInput(text),
+      handleKeyDown: (_viewInstance, event) =>
+        this.handleSuggestKeyDown(event),
       handlePaste: (viewInstance, event) =>
         this.handlePaste(viewInstance, event),
+      handleDOMEvents: {
+        mousedown: () => {
+          if (this.inlineDraft !== null) {
+            this.commitInlineSuggestDraft();
+          }
+          return false;
+        },
+        click: (_view, event) => {
+          const target = event.target;
+          if (!(target instanceof Element)) return false;
+          const annotated = target.closest("[data-discussion-id]");
+          if (annotated instanceof HTMLElement) {
+            const id = annotated.dataset["discussionId"];
+            if (id !== undefined && id.length > 0) {
+              this.options.onDiscussionClick?.(id);
+            }
+          }
+          return false;
+        },
+      },
+      nodeViews:
+        this.mode === "rendered"
+          ? {
+              list_item: (node, view, getPos) =>
+                new TaskListItemView(node, view, getPos),
+            }
+          : {},
       attributes: {
         class: `teff-editor teff-editor-${this.mode}`,
-        spellcheck: "false",
+        spellcheck: this.mode === "rendered" ? "true" : "false",
         "aria-label":
           this.mode === "rendered"
-            ? "Rendered Markdown editor"
+            ? "Document editor"
             : "Markdown source editor",
       },
     });
@@ -191,15 +549,18 @@ export class TeffEditor {
     const itemType = listItemType();
     const listEnter: Command =
       itemType === undefined
-        ? () => false
+        ? newlineInCode
         : chainCommands(newlineInCode, splitListItem(itemType));
-    const listTab: Command =
+    const tabCommand: Command =
       itemType === undefined
-        ? insertCodeTab
-        : chainCommands(sinkListItem(itemType), insertCodeTab);
-    const listUntab: Command =
-      itemType === undefined ? () => false : liftListItem(itemType);
+        ? chainCommands(goToNextCell(1), insertCodeTab)
+        : chainCommands(goToNextCell(1), sinkListItem(itemType), insertCodeTab);
+    const shiftTabCommand: Command =
+      itemType === undefined
+        ? goToNextCell(-1)
+        : chainCommands(goToNextCell(-1), liftListItem(itemType));
     return [
+      buildMarkdownInputRules(),
       history(),
       keymap({
         "Mod-z": undo,
@@ -207,59 +568,341 @@ export class TeffEditor {
         "Mod-y": redo,
         "Mod-b": markCommand("strong"),
         "Mod-i": markCommand("em"),
+        "Mod-Shift-s": markCommand("strikethrough"),
+        "Mod-e": markCommand("code"),
         "Mod-`": markCommand("code"),
         Enter: listEnter,
-        Tab: listTab,
-        "Shift-Tab": listUntab,
+        Tab: tabCommand,
+        "Shift-Tab": shiftTabCommand,
       }),
       keymap(baseKeymap),
+      gapCursor(),
+      tableEditing(),
       createDecorationPlugin(),
     ];
   }
 
+  private applyInlineDraft(next: SuggestedEditCapture): void {
+    this.inlineDraft = next;
+    this.setDraftSuggestion({
+      range: next.range,
+      replacement: next.replacement,
+    });
+    // Collapse browser text selection to the draft end so the native selection
+    // highlight doesn't obscure the inline red strikethrough + green insertion.
+    if (this.view.state.selection.from !== this.view.state.selection.to) {
+      this.suppressCallbacks = true;
+      try {
+        this.selectByteRange({ start: next.range.end, end: next.range.end });
+      } finally {
+        this.suppressCallbacks = false;
+      }
+      this.options.onSelectionChange(this.getSelectionRange(), null);
+    }
+    this.options.onSuggestEdit?.(next);
+    // Keep keyboard focus pinned to the document canvas during inline typing.
+    if (document.activeElement !== this.view.dom) {
+      this.view.focus();
+    }
+  }
+
+  private handleSuggestTextInput(text: string): boolean {
+    if (this.interactionMode !== "suggesting" || !this.editable) return false;
+    if (text.length === 0) return false;
+    if (this.inlineDraft !== null) {
+      this.applyInlineDraft({
+        ...this.inlineDraft,
+        replacement: this.inlineDraft.replacement + text,
+      });
+      return true;
+    }
+    const range = this.getSelectionRange();
+    if (range === null) return false;
+    const originalText = sliceBodyBytes(this.sourceBody, range.start, range.end);
+    this.applyInlineDraft({
+      range,
+      originalText,
+      replacement: text,
+    });
+    return true;
+  }
+
+  private handleSuggestKeyDown(event: KeyboardEvent): boolean {
+    if (this.interactionMode !== "suggesting" || !this.editable) return false;
+    if (event.isComposing) return false;
+    const mod = event.metaKey || event.ctrlKey;
+
+    if (event.key === "Escape" && this.inlineDraft !== null) {
+      event.preventDefault();
+      this.cancelInlineSuggestDraft();
+      return true;
+    }
+
+    // Prevent Mod+Z / Mod+Y from undoing accepted document history into a suggestion.
+    if (
+      mod &&
+      (event.key.toLowerCase() === "z" || event.key.toLowerCase() === "y")
+    ) {
+      event.preventDefault();
+      if (event.key.toLowerCase() === "z" && !event.shiftKey && this.inlineDraft !== null) {
+        if (this.inlineDraft.replacement.length > 0) {
+          this.applyInlineDraft({
+            ...this.inlineDraft,
+            replacement: popLastCodePoint(this.inlineDraft.replacement),
+          });
+        } else {
+          this.cancelInlineSuggestDraft();
+        }
+      }
+      return true;
+    }
+
+    if (event.key === "Enter" && mod && this.inlineDraft !== null) {
+      event.preventDefault();
+      this.commitInlineSuggestDraft();
+      return true;
+    }
+
+    if (event.key === "Enter" && !mod && !event.altKey) {
+      event.preventDefault();
+      return this.handleSuggestTextInput("\n");
+    }
+
+    // Intercept printable characters directly on keydown BEFORE WebKitGTK
+    // mutates contenteditable DOM next to a Decoration.widget, guaranteeing
+    // continuous multi-character typing without focus loss.
+    if (event.key.length === 1 && !mod && !event.altKey) {
+      event.preventDefault();
+      return this.handleSuggestTextInput(event.key);
+    }
+
+    if (event.key === "Backspace" && !mod) {
+      event.preventDefault();
+      if (this.inlineDraft !== null) {
+        if (this.inlineDraft.replacement.length > 0) {
+          this.applyInlineDraft({
+            ...this.inlineDraft,
+            replacement: popLastCodePoint(this.inlineDraft.replacement),
+          });
+        } else if (this.inlineDraft.range.start > 0) {
+          const nextStart = prevCharByteOffset(
+            this.sourceBody,
+            this.inlineDraft.range.start,
+          );
+          const nextRange = { start: nextStart, end: this.inlineDraft.range.end };
+          this.applyInlineDraft({
+            range: nextRange,
+            originalText: sliceBodyBytes(
+              this.sourceBody,
+              nextRange.start,
+              nextRange.end,
+            ),
+            replacement: "",
+          });
+        }
+        return true;
+      }
+      const range = this.getSelectionRange();
+      if (range === null) return true;
+      if (range.end > range.start) {
+        this.applyInlineDraft({
+          range,
+          originalText: sliceBodyBytes(this.sourceBody, range.start, range.end),
+          replacement: "",
+        });
+      } else if (range.start > 0) {
+        const prevStart = prevCharByteOffset(this.sourceBody, range.start);
+        const delRange = { start: prevStart, end: range.start };
+        this.applyInlineDraft({
+          range: delRange,
+          originalText: sliceBodyBytes(
+            this.sourceBody,
+            delRange.start,
+            delRange.end,
+          ),
+          replacement: "",
+        });
+      }
+      return true;
+    }
+
+    if (event.key === "Delete" && !mod) {
+      event.preventDefault();
+      if (this.inlineDraft !== null) {
+        const nextEnd = nextCharByteOffset(
+          this.sourceBody,
+          this.inlineDraft.range.end,
+        );
+        if (nextEnd > this.inlineDraft.range.end) {
+          const nextRange = { start: this.inlineDraft.range.start, end: nextEnd };
+          this.applyInlineDraft({
+            ...this.inlineDraft,
+            range: nextRange,
+            originalText: sliceBodyBytes(
+              this.sourceBody,
+              nextRange.start,
+              nextRange.end,
+            ),
+          });
+        }
+        return true;
+      }
+      const range = this.getSelectionRange();
+      if (range === null) return true;
+      if (range.end > range.start) {
+        this.applyInlineDraft({
+          range,
+          originalText: sliceBodyBytes(this.sourceBody, range.start, range.end),
+          replacement: "",
+        });
+      } else {
+        const nextEnd = nextCharByteOffset(this.sourceBody, range.end);
+        if (nextEnd > range.end) {
+          const delRange = { start: range.end, end: nextEnd };
+          this.applyInlineDraft({
+            range: delRange,
+            originalText: sliceBodyBytes(
+              this.sourceBody,
+              delRange.start,
+              delRange.end,
+            ),
+            replacement: "",
+          });
+        }
+      }
+      return true;
+    }
+
+    if (
+      this.inlineDraft !== null &&
+      !event.shiftKey &&
+      (event.key === "ArrowLeft" ||
+        event.key === "ArrowRight" ||
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown" ||
+        event.key === "Home" ||
+        event.key === "End")
+    ) {
+      this.commitInlineSuggestDraft();
+      return false;
+    }
+
+    return false;
+  }
+
+  commitInlineSuggestDraft(): void {
+    const draft = this.inlineDraft;
+    if (draft === null) return;
+    this.inlineDraft = null;
+    this.setDraftSuggestion(null);
+    if (draft.replacement === draft.originalText) {
+      this.options.onSuggestCancel?.();
+      return;
+    }
+    this.options.onSuggestCommit?.(draft);
+  }
+
+  cancelInlineSuggestDraft(): void {
+    if (this.inlineDraft === null) return;
+    this.inlineDraft = null;
+    this.setDraftSuggestion(null);
+    this.options.onSuggestCancel?.();
+  }
+
+  syncInlineSuggestDraft(replacement: string): void {
+    if (this.inlineDraft !== null) {
+      this.inlineDraft = { ...this.inlineDraft, replacement };
+    }
+    if (this.draftSuggestion !== null) {
+      this.setDraftSuggestion({
+        range: this.draftSuggestion.range,
+        replacement,
+      });
+    }
+  }
+
   private handlePaste(view: EditorView, event: ClipboardEvent): boolean {
-    if (this.mode !== "source") return false;
     const clipboard = event.clipboardData;
     if (clipboard === null) return false;
     const text = clipboard.getData("text/plain");
     if (text === "") return false;
+    if (this.interactionMode === "suggesting" && this.editable) {
+      event.preventDefault();
+      return this.handleSuggestTextInput(text);
+    }
+    if (this.mode !== "source") return false;
     event.preventDefault();
     view.dispatch(view.state.tr.insertText(text).scrollIntoView());
+    return true;
+  }
+
+  private interceptAsSuggestion(
+    oldBody: string,
+    newBody: string,
+  ): boolean {
+    const edits = computeBodyEdits(oldBody, newBody);
+    if (edits.length === 0) return false;
+    const first = edits[0]!;
+    const last = edits[edits.length - 1]!;
+    const bodyBytes = encodeUtf8(oldBody);
+    const originalText = decodeUtf8(bodyBytes.slice(first.start, last.end));
+    let replacement = "";
+    if (edits.length === 1) {
+      replacement = decodeUtf8(Uint8Array.from(first.replacement));
+    } else {
+      const startUtf16 = utf8OffsetToUtf16(oldBody, first.start) ?? 0;
+      const tailLen = bodyBytes.length - last.end;
+      const newBytes = encodeUtf8(newBody);
+      const repEnd = Math.max(first.start, newBytes.length - tailLen);
+      replacement =
+        decodeUtf8(newBytes.slice(first.start, repEnd)) ||
+        newBody.slice(startUtf16);
+    }
+    this.applyInlineDraft({
+      range: { start: first.start, end: last.end },
+      originalText,
+      replacement,
+    });
     return true;
   }
 
   private dispatch(transaction: Transaction): void {
     const oldDoc = this.view.state.doc;
     const nextState = this.view.state.apply(transaction);
+    const isRemote =
+      this.suppressCallbacks || transaction.getMeta("teffRemote") === true;
+
     if (this.mode === "source") {
-      this.view.updateState(nextState);
       const nextBody = docToBody(nextState.doc);
       const changed = nextBody !== this.sourceBody;
-      if (changed) this.sourceBody = nextBody;
-      if (this.suppressCallbacks || transaction.getMeta("teffRemote") === true) {
+      if (changed && !isRemote && this.interactionMode === "suggesting") {
+        this.interceptAsSuggestion(this.sourceBody, nextBody);
         return;
       }
+      this.view.updateState(nextState);
+      if (changed) this.sourceBody = nextBody;
+      if (isRemote) return;
       if (changed) this.options.onChange(nextBody);
       if (changed || transaction.selectionSet) {
-        this.options.onSelectionChange(this.getSelectionRange());
+        this.emitSelection();
+        this.emitFormatState();
       }
       return;
     }
 
     if (!transaction.docChanged) {
       this.view.updateState(nextState);
-      if (
-        !this.suppressCallbacks &&
-        transaction.getMeta("teffRemote") !== true &&
-        transaction.selectionSet
-      ) {
-        this.options.onSelectionChange(this.getSelectionRange());
+      if (!isRemote && transaction.selectionSet) {
+        this.emitSelection();
+        this.emitFormatState();
       }
       return;
     }
 
-    if (this.suppressCallbacks || transaction.getMeta("teffRemote") === true) {
+    if (isRemote) {
       this.view.updateState(nextState);
+      this.emitOutline();
+      this.emitFormatState();
       return;
     }
 
@@ -275,19 +918,195 @@ export class TeffEditor {
       );
       return;
     }
+
+    if (
+      this.interactionMode === "suggesting" &&
+      change.edits.length > 0 &&
+      change.body !== this.sourceBody
+    ) {
+      this.interceptAsSuggestion(this.sourceBody, change.body);
+      return;
+    }
+
     this.view.updateState(nextState);
     if (change.edits.length === 0 || change.body === this.sourceBody) {
-      // A no-op rendered transaction must never produce a backend write.
       this.sourceMap = buildRenderedSourceMap(this.sourceBody, nextState.doc);
       if (transaction.selectionSet) {
-        this.options.onSelectionChange(this.getSelectionRange());
+        this.emitSelection();
+        this.emitFormatState();
       }
       return;
     }
     this.sourceBody = change.body;
     this.sourceMap = buildRenderedSourceMap(this.sourceBody, nextState.doc);
     this.options.onChange(change.body);
-    this.options.onSelectionChange(this.getSelectionRange());
+    this.emitOutline();
+    this.emitSelection();
+    this.emitFormatState();
+  }
+
+  private emitSelection(): void {
+    const range = this.getSelectionRange();
+    const rect =
+      range !== null && range.end > range.start
+        ? this.getSelectionRect()
+        : null;
+    this.options.onSelectionChange(range, rect);
+  }
+
+  private emitOutline(): void {
+    if (this.options.onOutlineChange === undefined) return;
+    if (this.mode === "rendered") {
+      this.options.onOutlineChange(extractOutline(this.view.state.doc));
+    } else {
+      const parsed = parseRenderedMarkdown(this.sourceBody);
+      this.options.onOutlineChange(extractOutline(parsed));
+    }
+  }
+
+  private emitFormatState(): void {
+    if (this.options.onFormatStateChange === undefined) return;
+    this.options.onFormatStateChange(this.getFormatState());
+  }
+
+  getOutline(): OutlineHeading[] {
+    if (this.mode === "rendered") {
+      return extractOutline(this.view.state.doc);
+    }
+    return extractOutline(parseRenderedMarkdown(this.sourceBody));
+  }
+
+  getFormatState(): EditorFormatState {
+    if (this.mode !== "rendered") {
+      return { ...DEFAULT_FORMAT_STATE };
+    }
+    const state = this.view.state;
+    const { from, $from, to, empty } = state.selection;
+    const hasMark = (markName: string): boolean => {
+      const markType = RENDERED_SCHEMA.marks[markName];
+      if (markType === undefined) return false;
+      if (empty) {
+        return Boolean(
+          markType.isInSet(state.storedMarks || $from.marks()),
+        );
+      }
+      return state.doc.rangeHasMark(from, to, markType);
+    };
+
+    let linkHref: string | null = null;
+    const linkType = RENDERED_SCHEMA.marks.link;
+    if (linkType !== undefined) {
+      const activeLink = linkType.isInSet(state.storedMarks || $from.marks());
+      if (activeLink !== undefined) {
+        linkHref = String(activeLink.attrs["href"] ?? "");
+      } else if (!empty) {
+        state.doc.nodesBetween(from, to, (node) => {
+          if (linkHref !== null) return false;
+          const found = linkType.isInSet(node.marks);
+          if (found !== undefined) {
+            linkHref = String(found.attrs["href"] ?? "");
+            return false;
+          }
+          return true;
+        });
+      }
+    }
+
+    const parent = $from.parent;
+    let blockType: EditorFormatState["blockType"] = "other";
+    let headingLevel: number | null = null;
+    let codeLanguage = "";
+    if (parent.type === RENDERED_SCHEMA.nodes.paragraph) {
+      blockType = "paragraph";
+    } else if (parent.type === RENDERED_SCHEMA.nodes.heading) {
+      blockType = "heading";
+      headingLevel = Number(parent.attrs["level"] ?? 1);
+    } else if (parent.type === RENDERED_SCHEMA.nodes.code_block) {
+      blockType = "code_block";
+      codeLanguage = String(parent.attrs["params"] ?? "");
+    }
+
+    let bulletList = false;
+    let orderedList = false;
+    let taskList = false;
+    let blockquote = false;
+    for (let depth = $from.depth; depth > 0; depth -= 1) {
+      const ancestor = $from.node(depth);
+      if (ancestor.type === RENDERED_SCHEMA.nodes.list_item) {
+        if (ancestor.attrs["checked"] !== null) {
+          taskList = true;
+        }
+      } else if (ancestor.type === RENDERED_SCHEMA.nodes.bullet_list) {
+        bulletList = true;
+      } else if (ancestor.type === RENDERED_SCHEMA.nodes.ordered_list) {
+        orderedList = true;
+      } else if (ancestor.type === RENDERED_SCHEMA.nodes.blockquote) {
+        blockquote = true;
+      }
+    }
+
+    return {
+      strong: hasMark("strong"),
+      em: hasMark("em"),
+      strikethrough: hasMark("strikethrough"),
+      code: hasMark("code"),
+      linkHref,
+      blockType,
+      headingLevel,
+      bulletList: bulletList && !taskList,
+      orderedList,
+      taskList,
+      blockquote,
+      inTable: isInTable(state),
+      codeLanguage,
+    };
+  }
+
+  getSelectionRect(): SelectionScreenRect | null {
+    const { from, to } = this.view.state.selection;
+    if (from === to) return null;
+    try {
+      const start = this.view.coordsAtPos(from);
+      const end = this.view.coordsAtPos(to);
+      const top = Math.min(start.top, end.top);
+      const bottom = Math.max(start.bottom, end.bottom);
+      const left = Math.min(start.left, end.left);
+      const right = Math.max(start.right, end.right);
+      return {
+        top,
+        left,
+        bottom,
+        right,
+        width: Math.max(1, right - left),
+        height: Math.max(1, bottom - top),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Computes the vertical top offset (relative to `scrollContainer`) for each
+   * discussion anchor currently resolved in the editor DOM, so right-margin
+   * cards can align beside their highlighted text.
+   */
+  getDiscussionAnchorTops(
+    scrollContainer: HTMLElement,
+  ): Record<string, number> {
+    const result: Record<string, number> = {};
+    const containerRect = scrollContainer.getBoundingClientRect();
+    const scrollTop = scrollContainer.scrollTop;
+    const nodes = this.view.dom.querySelectorAll<HTMLElement>(
+      "[data-discussion-id]",
+    );
+    for (const node of nodes) {
+      const id = node.dataset["discussionId"];
+      if (id === undefined || id in result) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.height === 0 && rect.width === 0) continue;
+      result[id] = Math.max(0, Math.round(rect.top - containerRect.top + scrollTop));
+    }
+    return result;
   }
 
   getBody(): string {
@@ -323,7 +1142,10 @@ export class TeffEditor {
     );
   }
 
-  private dispatchSelection(selection: Selection, scrollIntoView: boolean): void {
+  private dispatchSelection(
+    selection: Selection,
+    scrollIntoView: boolean,
+  ): void {
     const transaction = this.view.state.tr.setSelection(selection);
     if (scrollIntoView) transaction.scrollIntoView();
     this.view.dispatch(transaction);
@@ -340,6 +1162,56 @@ export class TeffEditor {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  scrollToPos(pos: number): void {
+    const doc = this.view.state.doc;
+    const clamped = Math.min(Math.max(pos + 1, 1), doc.content.size);
+    try {
+      this.dispatchSelection(TextSelection.near(doc.resolve(clamped)), true);
+      this.focus();
+    } catch {
+      // Ignore if position is out of bounds after edits.
+    }
+  }
+
+  scrollToHeading(heading: OutlineHeading): void {
+    if (this.mode === "rendered") {
+      this.scrollToPos(heading.pos);
+      return;
+    }
+    const text = this.getBody();
+    const prefix = "#".repeat(Math.max(1, Math.min(6, heading.level)));
+    const lines = text.split("\n");
+    let offset = 0;
+    let foundOffset: number | null = null;
+    for (const line of lines) {
+      const clean = line.replace(/\r$/, "").trim();
+      if (
+        clean.startsWith(`${prefix} `) &&
+        clean.slice(prefix.length).trim().replace(/\s+#+$/, "") === heading.text
+      ) {
+        foundOffset = offset;
+        break;
+      }
+      offset += line.length + 1;
+    }
+    if (foundOffset === null) {
+      const fallback = text.indexOf(heading.text);
+      if (fallback >= 0) foundOffset = fallback;
+    }
+    if (foundOffset !== null) {
+      const pmPos = Math.min(1 + foundOffset, this.view.state.doc.content.size);
+      try {
+        this.dispatchSelection(
+          TextSelection.create(this.view.state.doc, pmPos, pmPos),
+          true,
+        );
+        this.focus();
+      } catch {
+        // Ignore if position is out of bounds.
+      }
     }
   }
 
@@ -399,15 +1271,11 @@ export class TeffEditor {
           preserved === null ? 0 : utf8OffsetToUtf16(body, preserved.start);
         const toUtf16 =
           preserved === null ? 0 : utf8OffsetToUtf16(body, preserved.end);
-        const from = Math.min(
-          Math.max(fromUtf16 ?? 0, 0),
-          body.length,
-        );
+        const from = Math.min(Math.max(fromUtf16 ?? 0, 0), body.length);
         const to = Math.min(Math.max(toUtf16 ?? from, from), body.length);
         transaction.setSelection(
           TextSelection.create(transaction.doc, 1 + from, 1 + to),
         );
-        transaction.scrollIntoView();
         this.view.dispatch(transaction);
       } else {
         const freshDoc = parseRenderedMarkdown(body);
@@ -429,13 +1297,14 @@ export class TeffEditor {
         } else {
           transaction.setSelection(Selection.atStart(transaction.doc));
         }
-        transaction.scrollIntoView();
         this.view.dispatch(transaction);
       }
     } finally {
       this.suppressCallbacks = false;
     }
-    this.options.onSelectionChange(this.getSelectionRange());
+    this.emitOutline();
+    this.emitSelection();
+    this.emitFormatState();
   }
 
   setMode(mode: EditorSurfaceMode): void {
@@ -449,15 +1318,22 @@ export class TeffEditor {
       const state = this.buildState(body);
       oldView.destroy();
       this.view = this.createView(state);
+      this.view.dom.classList.toggle(
+        "is-inline-suggesting",
+        this.inlineDraft !== null,
+      );
       this.updateDecorations(
         this.lastDocumentView,
         this.lastSelectedDiscussionId,
+        this.draftSuggestion,
       );
       this.restoreSelectionAfterRebuild(preserved);
     } finally {
       this.suppressCallbacks = false;
     }
-    this.options.onSelectionChange(this.getSelectionRange());
+    this.emitOutline();
+    this.emitSelection();
+    this.emitFormatState();
   }
 
   private restoreSelectionAfterRebuild(range: ByteRange | null): void {
@@ -477,7 +1353,7 @@ export class TeffEditor {
           false,
         );
       } catch {
-        // Keep the default selection.
+        // Keep default selection.
       }
       return;
     }
@@ -487,17 +1363,36 @@ export class TeffEditor {
     this.setRenderedSelection(positions.from, positions.to);
   }
 
+  setDraftSuggestion(draft: DraftSuggestionPreview | null): void {
+    this.draftSuggestion = draft;
+    if (draft === null) {
+      this.inlineDraft = null;
+    }
+    this.view.dom.classList.toggle(
+      "is-inline-suggesting",
+      this.inlineDraft !== null,
+    );
+    this.updateDecorations(
+      this.lastDocumentView,
+      this.lastSelectedDiscussionId,
+      draft,
+    );
+  }
+
   updateDecorations(
     view: DocumentView | null,
     selectedDiscussionId: string | null,
+    draftSuggestion: DraftSuggestionPreview | null = this.draftSuggestion,
   ): UnresolvedAnchors {
     this.lastDocumentView = view;
     this.lastSelectedDiscussionId = selectedDiscussionId;
+    this.draftSuggestion = draftSuggestion;
     if (this.mode === "source") {
       const decorations = buildDecorationSet(
         this.view.state.doc,
         view,
         selectedDiscussionId,
+        draftSuggestion,
       );
       this.view.dispatch(
         this.view.state.tr.setMeta(decorationPluginKey, decorations),
@@ -517,8 +1412,6 @@ export class TeffEditor {
       return this.getUnresolvedAnchors();
     }
     if (this.sourceMap.body !== view.body) {
-      // Local source edits are ahead of the last backend view; keep mapped
-      // decorations untouched until the backend confirms the new token.
       return this.getUnresolvedAnchors();
     }
     const result = buildRenderedDecorationSet(
@@ -526,6 +1419,7 @@ export class TeffEditor {
       this.sourceMap,
       view,
       selectedDiscussionId,
+      draftSuggestion,
     );
     this.view.dispatch(
       this.view.state.tr.setMeta(decorationPluginKey, result.decorations),
@@ -547,7 +1441,7 @@ export class TeffEditor {
   setEditable(editable: boolean): void {
     if (this.editable === editable) return;
     this.editable = editable;
-    this.view.setProps({ editable: () => this.editable });
+    this.view.setProps({ editable: () => this.isViewEditable() });
   }
 
   private runRenderedCommand(command: Command): boolean {
@@ -555,7 +1449,15 @@ export class TeffEditor {
     return command(this.view.state, this.view.dispatch, this.view);
   }
 
-  toggleMark(name: "strong" | "em" | "code"): boolean {
+  undo(): boolean {
+    return undo(this.view.state, this.view.dispatch);
+  }
+
+  redo(): boolean {
+    return redo(this.view.state, this.view.dispatch);
+  }
+
+  toggleMark(name: "strong" | "em" | "code" | "strikethrough"): boolean {
     if (this.mode !== "rendered") return false;
     const markType = RENDERED_SCHEMA.marks[name];
     if (markType === undefined) return false;
@@ -570,6 +1472,20 @@ export class TeffEditor {
     const nodeType = RENDERED_SCHEMA.nodes[name];
     if (nodeType === undefined) return false;
     return this.runRenderedCommand(setBlockType(nodeType, attrs));
+  }
+
+  setCodeBlockLanguage(language: string): boolean {
+    if (this.mode !== "rendered") return false;
+    const { $from } = this.view.state.selection;
+    if ($from.parent.type !== RENDERED_SCHEMA.nodes.code_block) return false;
+    const pos = $from.before($from.depth);
+    this.view.dispatch(
+      this.view.state.tr.setNodeMarkup(pos, undefined, {
+        ...$from.parent.attrs,
+        params: language.trim(),
+      }),
+    );
+    return true;
   }
 
   toggleList(name: "bullet_list" | "ordered_list"): boolean {
@@ -590,6 +1506,46 @@ export class TeffEditor {
     );
   }
 
+  toggleTaskList(): boolean {
+    if (this.mode !== "rendered") return false;
+    const bulletType = RENDERED_SCHEMA.nodes.bullet_list;
+    const itemType = listItemType();
+    if (bulletType === undefined || itemType === undefined) return false;
+    const state = this.view.state;
+    const $from = state.selection.$from;
+    for (let depth = $from.depth; depth > 0; depth -= 1) {
+      const node = $from.node(depth);
+      if (node.type === itemType) {
+        const pos = $from.before(depth);
+        const current = node.attrs["checked"] as boolean | null;
+        this.view.dispatch(
+          state.tr.setNodeMarkup(pos, undefined, {
+            ...node.attrs,
+            checked: current === null ? false : null,
+          }),
+        );
+        return true;
+      }
+    }
+    const wrapped = this.runRenderedCommand(wrapInList(bulletType));
+    if (!wrapped) return false;
+    const nextState = this.view.state;
+    const nextFrom = nextState.selection.$from;
+    for (let depth = nextFrom.depth; depth > 0; depth -= 1) {
+      const node = nextFrom.node(depth);
+      if (node.type === itemType) {
+        this.view.dispatch(
+          nextState.tr.setNodeMarkup(nextFrom.before(depth), undefined, {
+            ...node.attrs,
+            checked: false,
+          }),
+        );
+        return true;
+      }
+    }
+    return true;
+  }
+
   toggleBlockquote(): boolean {
     if (this.mode !== "rendered") return false;
     const quoteType = RENDERED_SCHEMA.nodes.blockquote;
@@ -605,23 +1561,123 @@ export class TeffEditor {
     return this.runRenderedCommand(inQuote ? lift : wrapIn(quoteType));
   }
 
+  insertHorizontalRule(): boolean {
+    if (this.mode !== "rendered") return false;
+    const hr = RENDERED_SCHEMA.nodes.horizontal_rule;
+    if (hr === undefined) return false;
+    this.view.dispatch(this.view.state.tr.replaceSelectionWith(hr.create()));
+    return true;
+  }
+
+  insertTable(rows = 3, cols = 3): boolean {
+    if (this.mode !== "rendered") return false;
+    const tableType = RENDERED_SCHEMA.nodes["table"];
+    const rowType = RENDERED_SCHEMA.nodes["table_row"];
+    const headerType = RENDERED_SCHEMA.nodes["table_header"];
+    const cellType = RENDERED_SCHEMA.nodes["table_cell"];
+    const paragraphType = RENDERED_SCHEMA.nodes.paragraph;
+    if (!tableType || !rowType || !headerType || !cellType || !paragraphType) {
+      return false;
+    }
+    const headerCells = Array.from({ length: cols }, (_, index) =>
+      headerType.create(null, [
+        paragraphType.create(null, [
+          RENDERED_SCHEMA.text(`Column ${index + 1}`),
+        ]),
+      ]),
+    );
+    const bodyRows = Array.from({ length: Math.max(1, rows - 1) }, () =>
+      rowType.create(
+        null,
+        Array.from({ length: cols }, () =>
+          cellType.create(null, [paragraphType.create()]),
+        ),
+      ),
+    );
+    const tableNode = tableType.create(null, [
+      rowType.create(null, headerCells),
+      ...bodyRows,
+    ]);
+    this.view.dispatch(
+      this.view.state.tr.replaceSelectionWith(tableNode).scrollIntoView(),
+    );
+    return true;
+  }
+
+  tableAction(
+    action: "addRow" | "addColumn" | "deleteRow" | "deleteColumn" | "deleteTable",
+  ): boolean {
+    if (this.mode !== "rendered") return false;
+    switch (action) {
+      case "addRow":
+        return this.runRenderedCommand(addRowAfter);
+      case "addColumn":
+        return this.runRenderedCommand(addColumnAfter);
+      case "deleteRow":
+        return this.runRenderedCommand(deleteRow);
+      case "deleteColumn":
+        return this.runRenderedCommand(deleteColumn);
+      case "deleteTable":
+        return this.runRenderedCommand(deleteTable);
+    }
+  }
+
   setLink(href: string | null): boolean {
     if (this.mode !== "rendered") return false;
     const linkType = RENDERED_SCHEMA.marks.link;
     if (linkType === undefined) return false;
     const state = this.view.state;
     const trimmed = (href ?? "").trim();
+    const { from, to } = state.selection;
     if (trimmed.length === 0) {
-      const { from, to } = state.selection;
       if (from === to) return false;
       const transaction = state.tr.removeMark(from, to, linkType);
       if (!transaction.docChanged) return false;
       this.view.dispatch(transaction);
       return true;
     }
-    return this.runRenderedCommand(
-      toggleMarkCommand(linkType, { href: trimmed, title: null }),
-    );
+    if (from === to) {
+      const textNode = RENDERED_SCHEMA.text(trimmed, [
+        linkType.create({ href: trimmed, title: null }),
+      ]);
+      this.view.dispatch(state.tr.replaceSelectionWith(textNode, false));
+      return true;
+    }
+    const tr = state.tr
+      .removeMark(from, to, linkType)
+      .addMark(from, to, linkType.create({ href: trimmed, title: null }));
+    this.view.dispatch(tr);
+    return true;
+  }
+
+  findMatches(query: string): SearchMatch[] {
+    const trimmed = query.trim();
+    if (trimmed.length === 0) return [];
+    const needle = trimmed.toLowerCase();
+    const matches: SearchMatch[] = [];
+    this.view.state.doc.descendants((node, pos) => {
+      if (!node.isText) return true;
+      const hay = (node.text ?? "").toLowerCase();
+      let index = hay.indexOf(needle);
+      while (index !== -1) {
+        matches.push({ from: pos + index, to: pos + index + trimmed.length });
+        index = hay.indexOf(needle, index + Math.max(1, trimmed.length));
+      }
+      return true;
+    });
+    return matches;
+  }
+
+  selectSearchMatch(match: SearchMatch): boolean {
+    return this.setRenderedSelection(match.from, match.to);
+  }
+
+  replaceSearchMatch(match: SearchMatch, replacement: string): boolean {
+    const tr = this.view.state.tr
+      .insertText(replacement, match.from, match.to)
+      .scrollIntoView();
+    this.view.dispatch(tr);
+    return true;
   }
 
   focus(): void {

@@ -1,7 +1,9 @@
 // Isolated Tauri IPC adapter. All UI code depends on the TeffBackend
-// interface, so final command signatures only need wiring here.
+// interface, so command signatures and browser-preview fallbacks stay isolated here.
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 import type {
   AddCommentRequest,
@@ -9,10 +11,14 @@ import type {
   ApplyAcceptedRequest,
   DecideRequest,
   DirectEditRequest,
+  DocumentChangedPayload,
+  DocumentFingerprint,
   DocumentView,
   GitCommitRequest,
+  GitCommitSummary,
   GitCommitView,
   GitFetchMergeRequest,
+  GitIdentityView,
   GitMergeView,
   GitPushRequest,
   GitPushView,
@@ -27,6 +33,7 @@ import type {
   SemanticMergeRequest,
   SemanticMergeView,
   SuggestRequest,
+  WorkspaceListing,
 } from "./types";
 
 export interface BackendErrorShape {
@@ -61,6 +68,10 @@ export function toBackendError(error: unknown): BackendError {
     return new BackendError("backend_error", error);
   }
   return new BackendError("backend_error", String(error));
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
 export interface TeffBackend {
@@ -120,6 +131,25 @@ export interface TeffBackend {
     repoPath: string,
     request: ResolveSemanticConflictsRequest,
   ): Promise<SemanticMergeView>;
+  defaultWorkspacePath(): Promise<string | null>;
+  listWorkspaceFiles(root: string): Promise<WorkspaceListing>;
+  createDocument(path: string, initialContent?: string): Promise<DocumentView>;
+  createDirectory(path: string): Promise<string>;
+  renameDocument(from: string, to: string): Promise<string>;
+  gitUserIdentity(path?: string): Promise<GitIdentityView>;
+  gitRemotes(repoPath: string): Promise<string[]>;
+  gitRecentCommits(
+    repoPath: string,
+    relativePath?: string,
+    limit?: number,
+  ): Promise<GitCommitSummary[]>;
+  documentFingerprint(path: string): Promise<DocumentFingerprint>;
+  watchDocument(path: string | null, knownToken: string | null): Promise<void>;
+  onDocumentChanged(
+    handler: (payload: DocumentChangedPayload) => void,
+  ): Promise<UnlistenFn>;
+  pickWorkspaceFolder(defaultPath?: string): Promise<string | null>;
+  pickMarkdownFile(defaultPath?: string): Promise<string | null>;
 }
 
 export function createTauriBackend(): TeffBackend {
@@ -172,5 +202,59 @@ export function createTauriBackend(): TeffBackend {
         repo_path: repoPath,
         request,
       }),
+    defaultWorkspacePath: () => invoke<string | null>("default_workspace_path"),
+    listWorkspaceFiles: (root) =>
+      invoke<WorkspaceListing>("list_workspace_files", { root }),
+    createDocument: (path, initialContent) =>
+      invoke<DocumentView>("create_document", {
+        path,
+        initial_content: initialContent ?? null,
+      }),
+    createDirectory: (path) => invoke<string>("create_directory", { path }),
+    renameDocument: (from, to) =>
+      invoke<string>("rename_document", { from, to }),
+    gitUserIdentity: (path) =>
+      invoke<GitIdentityView>("git_user_identity", { path: path ?? null }),
+    gitRemotes: (repoPath) =>
+      invoke<string[]>("git_remotes", { repo_path: repoPath }),
+    gitRecentCommits: (repoPath, relativePath, limit) =>
+      invoke<GitCommitSummary[]>("git_recent_commits", {
+        repo_path: repoPath,
+        relative_path: relativePath ?? null,
+        limit: limit ?? 20,
+      }),
+    documentFingerprint: (path) =>
+      invoke<DocumentFingerprint>("document_fingerprint", { path }),
+    watchDocument: (path, knownToken) =>
+      invoke<void>("watch_document", { path, known_token: knownToken }),
+    onDocumentChanged: async (handler) => {
+      if (!isTauriRuntime()) {
+        return () => {};
+      }
+      return listen<DocumentChangedPayload>("teff://document-changed", (event) => {
+        handler(event.payload);
+      });
+    },
+    pickWorkspaceFolder: async (defaultPath) => {
+      if (!isTauriRuntime()) return null;
+      const result = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "Open Project Workspace",
+        ...(defaultPath ? { defaultPath } : {}),
+      });
+      return typeof result === "string" ? result : null;
+    },
+    pickMarkdownFile: async (defaultPath) => {
+      if (!isTauriRuntime()) return null;
+      const result = await openDialog({
+        directory: false,
+        multiple: false,
+        title: "Open Markdown Document",
+        filters: [{ name: "Markdown", extensions: ["md", "markdown"] }],
+        ...(defaultPath ? { defaultPath } : {}),
+      });
+      return typeof result === "string" ? result : null;
+    },
   };
 }
