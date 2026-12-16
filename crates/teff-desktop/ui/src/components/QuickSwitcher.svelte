@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import {
     Edit3,
     FileCode2,
@@ -10,7 +11,7 @@
     Sparkles,
   } from "@lucide/svelte";
   import type { TeffStore } from "../state/appStore.svelte";
-  import { focusOnMount } from "../ui/actions";
+  import { focusDialog } from "../ui/actions";
 
   interface Props {
     store: TeffStore;
@@ -20,6 +21,28 @@
 
   let query = $state("");
   let selectedIdx = $state(0);
+  let previousFocus: HTMLElement | null = null;
+
+  onMount(() => {
+    const active = document.activeElement;
+    previousFocus =
+      active instanceof HTMLElement && active !== document.body
+        ? active
+        : null;
+  });
+
+  function restorePreviousFocus(): void {
+    const target =
+      previousFocus !== null && previousFocus.isConnected
+        ? previousFocus
+        : store.getEditor()?.view.dom ?? null;
+    target?.focus({ preventScroll: true });
+  }
+
+  function closePalette(refocus = true): void {
+    store.quickSwitcherOpen = false;
+    if (refocus) restorePreviousFocus();
+  }
 
   interface PaletteItem {
     id: string;
@@ -38,8 +61,10 @@
         label: entry.name,
         detail: entry.relative_path,
         run: () => {
-          store.quickSwitcherOpen = false;
-          void store.openDocument(entry.path, true);
+          closePalette(false);
+          void store.openDocument(entry.path, true).then((ok) => {
+            if (ok) store.getEditor()?.focus();
+          });
         },
       }));
 
@@ -50,7 +75,7 @@
         label: "Open project folder...",
         detail: "Switch workspace directory",
         run: () => {
-          store.quickSwitcherOpen = false;
+          closePalette(true);
           void store.pickAndOpenWorkspace();
         },
       },
@@ -60,7 +85,7 @@
         label: "Switch to Suggesting mode",
         detail: "Edits become proposed changes",
         run: () => {
-          store.quickSwitcherOpen = false;
+          closePalette(true);
           store.setInteractionMode("suggesting");
         },
       },
@@ -70,7 +95,7 @@
         label: "Switch to Editing mode",
         detail: "Direct Markdown editing",
         run: () => {
-          store.quickSwitcherOpen = false;
+          closePalette(true);
           store.setInteractionMode("editing");
         },
       },
@@ -83,7 +108,7 @@
             : "Switch to Visual Editor view",
         detail: "Toggle rendered / source surface",
         run: () => {
-          store.quickSwitcherOpen = false;
+          closePalette(true);
           store.setSurfaceMode(
             store.surfaceMode === "rendered" ? "source" : "rendered",
           );
@@ -95,7 +120,7 @@
         label: "Open Git Sync & Snapshots",
         detail: "Commit, pull & merge, or push",
         run: () => {
-          store.quickSwitcherOpen = false;
+          closePalette(true);
           store.syncPopoverOpen = true;
           void store.refreshGitStatus();
         },
@@ -106,7 +131,7 @@
         label: "Open Settings & Identity",
         detail: "Actor name, theme, open path",
         run: () => {
-          store.quickSwitcherOpen = false;
+          closePalette(true);
           store.settingsModalOpen = true;
         },
       },
@@ -132,7 +157,7 @@
   function onKeydown(event: KeyboardEvent): void {
     if (event.key === "Escape") {
       event.preventDefault();
-      store.quickSwitcherOpen = false;
+      closePalette(true);
     } else if (event.key === "ArrowDown") {
       event.preventDefault();
       if (allItems.length > 0) {
@@ -154,7 +179,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="palette-backdrop"
-  onclick={() => (store.quickSwitcherOpen = false)}
+  onclick={() => closePalette(true)}
 >
   <div
     class="palette"
@@ -162,6 +187,7 @@
     aria-modal="true"
     aria-label="Quick switcher"
     tabindex="-1"
+    use:focusDialog={{ focus: ".palette-input", restore: false }}
     onclick={(event) => event.stopPropagation()}
   >
     <div class="search-row">
@@ -169,7 +195,6 @@
       <input
         type="text"
         class="palette-input"
-        use:focusOnMount
         placeholder="Jump to document or run a command..."
         bind:value={query}
         onkeydown={onKeydown}

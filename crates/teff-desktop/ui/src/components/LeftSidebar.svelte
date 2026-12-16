@@ -31,6 +31,46 @@
   let renamingOriginalName = $state("");
   let renameValue = $state("");
   let filterText = $state("");
+  let createTrigger = $state<HTMLButtonElement | null>(null);
+  let renameTrigger = $state<HTMLButtonElement | null>(null);
+
+  function restoreSidebarFocus(trigger: HTMLElement | null): void {
+    requestAnimationFrame(() => {
+      if (trigger !== null && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
+        return;
+      }
+      const label =
+        trigger?.getAttribute("aria-label") ?? trigger?.getAttribute("title");
+      const replacement =
+        label !== null && label !== undefined
+          ? document.querySelector<HTMLElement>(
+              `button[aria-label="${CSS.escape(label)}"]`,
+            )
+          : null;
+      if (replacement !== null) {
+        replacement.focus({ preventScroll: true });
+      } else {
+        store.getEditor()?.focus();
+      }
+    });
+  }
+
+  function cancelCreate(): void {
+    const trigger = createTrigger;
+    creatingKind = null;
+    createName = "";
+    createTrigger = null;
+    restoreSidebarFocus(trigger);
+  }
+
+  function cancelRename(): void {
+    const trigger = renameTrigger;
+    renamingPath = null;
+    renamingOriginalName = "";
+    renameTrigger = null;
+    restoreSidebarFocus(trigger);
+  }
 
   const dirtySet = $derived(
     new Set(store.gitStatus?.entries.map((entry) => entry.path) ?? []),
@@ -72,9 +112,10 @@
   async function submitCreate(): Promise<void> {
     const name = createName.trim();
     if (name.length === 0) {
-      creatingKind = null;
+      cancelCreate();
       return;
     }
+    const trigger = createTrigger;
     const ok =
       creatingKind === "file"
         ? await store.createNewDocument(name)
@@ -82,24 +123,36 @@
     if (ok) {
       creatingKind = null;
       createName = "";
+      createTrigger = null;
+      restoreSidebarFocus(trigger);
     }
   }
 
-  function beginRename(entry: WorkspaceFileEntry): void {
+  function beginRename(
+    entry: WorkspaceFileEntry,
+    trigger: HTMLButtonElement,
+  ): void {
+    renameTrigger = trigger;
     renamingPath = entry.path;
     renamingOriginalName = entry.name;
     renameValue = entry.name;
   }
 
-  async function submitRename(): Promise<void> {
+  async function submitRename(restoreFocusAfter: boolean): Promise<void> {
     if (renamingPath === null) return;
     const from = renamingPath;
     const original = renamingOriginalName;
     const nextName = renameValue.trim();
+    const trigger = renameTrigger;
     renamingPath = null;
     renamingOriginalName = "";
-    if (nextName.length === 0 || nextName === original) return;
+    renameTrigger = null;
+    if (nextName.length === 0 || nextName === original) {
+      if (restoreFocusAfter) restoreSidebarFocus(trigger);
+      return;
+    }
     await store.renameFile(from, nextName);
+    if (restoreFocusAfter) restoreSidebarFocus(trigger);
   }
 </script>
 
@@ -148,7 +201,8 @@
           title="New Markdown document"
           aria-label="New document"
           disabled={store.workspace === null}
-          onclick={() => {
+          onclick={(event) => {
+            createTrigger = event.currentTarget;
             creatingKind = "file";
             createName = "";
           }}
@@ -161,7 +215,8 @@
           title="New folder"
           aria-label="New folder"
           disabled={store.workspace === null}
-          onclick={() => {
+          onclick={(event) => {
+            createTrigger = event.currentTarget;
             creatingKind = "folder";
             createName = "";
           }}
@@ -209,7 +264,11 @@
             : "docs/rfcs"}
           bind:value={createName}
           onkeydown={(event) => {
-            if (event.key === "Escape") creatingKind = null;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              cancelCreate();
+            }
           }}
         />
         <div class="inline-create-actions">
@@ -217,7 +276,7 @@
           <button
             type="button"
             class="btn btn-ghost btn-sm"
-            onclick={() => (creatingKind = null)}
+            onclick={cancelCreate}
           >
             Cancel
           </button>
@@ -250,7 +309,8 @@
           <button
             type="button"
             class="btn btn-primary btn-sm"
-            onclick={() => {
+            onclick={(event) => {
+              createTrigger = event.currentTarget;
               creatingKind = "file";
               createName = "README.md";
             }}
@@ -273,7 +333,7 @@
                   style:padding-left={`${10 + depth * 14}px`}
                   onsubmit={(event) => {
                     event.preventDefault();
-                    void submitRename();
+                    void submitRename(true);
                   }}
                 >
                   <input
@@ -281,9 +341,13 @@
                     class="input rename-input"
                     use:focusOnMount
                     bind:value={renameValue}
-                    onblur={() => void submitRename()}
+                    onblur={() => void submitRename(false)}
                     onkeydown={(event) => {
-                      if (event.key === "Escape") renamingPath = null;
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        cancelRename();
+                      }
                     }}
                   />
                 </form>
@@ -315,7 +379,14 @@
                     <FileText size={14} class="file-icon" />
                     <span class="row-label">{entry.name}</span>
                     <span class="row-badges">
-                      {#if !entry.valid || entry.ambiguous}
+                      {#if entry.inspected === false}
+                        <span
+                          class="status-icon unknown"
+                          title="Not inspected (workspace scan limit)"
+                        >
+                          ?
+                        </span>
+                      {:else if !entry.valid || entry.ambiguous}
                         <span class="status-icon danger" title="Needs recovery">
                           <ShieldAlert size={13} />
                         </span>
@@ -342,7 +413,7 @@
                     class="row-action"
                     title="Rename document"
                     aria-label={`Rename ${entry.name}`}
-                    onclick={() => beginRename(entry)}
+                    onclick={(event) => beginRename(entry, event.currentTarget)}
                   >
                     <Pencil size={11} />
                   </button>
@@ -626,6 +697,20 @@
   .status-icon.danger {
     color: var(--danger);
     display: inline-flex;
+  }
+
+  .status-icon.unknown {
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 13px;
+    height: 13px;
+    border: 1px solid currentColor;
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
   }
 
   .row-action {

@@ -238,6 +238,8 @@
 <style>
   .topbar {
     height: 50px;
+    min-height: 50px;
+    flex: 0 0 50px;
     padding: 0 14px;
     display: grid;
     grid-template-columns: 1fr auto 1fr;

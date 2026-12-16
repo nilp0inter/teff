@@ -164,6 +164,38 @@ fn comment_reply_resolve_reopen_and_direct_edits() {
 }
 
 #[test]
+fn direct_edit_spanning_marker_preserves_marker_and_desyncs() {
+    let dir = TempDir::new().expect("tempdir");
+    let (path, view) = write_file(&dir, "doc.md", b"Hello world\n");
+    let view = comment(&path, &view.content_token, 0, 5, "Greet");
+    let discussion_id = view.discussions[0].id.clone();
+
+    let view = TeffService::direct_edit(
+        &path,
+        &view.content_token,
+        &DirectEditRequest {
+            edits: vec![BodyEdit {
+                start: 0,
+                end: 11,
+                replacement: b"Goodbye all".to_vec(),
+            }],
+        },
+    )
+    .expect("direct edit spanning marker");
+    assert!(view.body.starts_with("Goodbye all\n"));
+    let discussion = view
+        .discussions
+        .iter()
+        .find(|discussion| discussion.id == discussion_id)
+        .expect("discussion preserved");
+    assert_eq!(discussion.anchor.marker_endpoint, 11);
+    assert!(!discussion.synced);
+    assert_eq!(discussion.health, "desync");
+    assert!(view.valid);
+    assert!(view.has_stale);
+}
+
+#[test]
 fn suggest_exact_version_decide_and_apply() {
     let dir = TempDir::new().expect("tempdir");
     let (path, view) = write_file(&dir, "doc.md", b"Hello world\n");

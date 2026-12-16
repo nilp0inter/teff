@@ -844,6 +844,7 @@ fn workspace_commands_list_create_rename_fingerprint_and_git_metadata() {
     assert!(!file_entry.is_dir);
     assert_eq!(file_entry.open_discussions, 1);
     assert!(file_entry.valid);
+    assert!(file_entry.inspected);
 
     let fp = document_fingerprint(doc_path.display().to_string()).expect("fingerprint");
     assert_eq!(fp.content_token, commented.content_token.as_str());
@@ -892,4 +893,11 @@ fn workspace_commands_list_create_rename_fingerprint_and_git_metadata() {
     .expect("rename");
     assert!(Path::new(&renamed).exists());
     assert!(!doc_path.exists());
+
+    let invalid = rename_document(
+        renamed.clone(),
+        repo.join("docs/specs/architecture").display().to_string(),
+    )
+    .expect_err("extensionless rename must fail");
+    assert_eq!(invalid.code, "invalid_path");
 }

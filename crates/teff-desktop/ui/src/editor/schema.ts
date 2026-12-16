@@ -10,7 +10,8 @@ export const teffSchema = new Schema({
     paragraph: {
       group: "block",
       content: "text*",
-      parseDOM: [{ tag: "p" }],
+      whitespace: "pre",
+      parseDOM: [{ tag: "p", preserveWhitespace: "full" }],
       toDOM() {
         return ["p", { class: "teff-body" }, 0];
       },

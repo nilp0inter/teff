@@ -223,7 +223,12 @@
             placeholder="https://example.com"
             bind:value={linkUrl}
             onkeydown={(event) => {
-              if (event.key === "Escape") store.linkPopoverOpen = false;
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                store.linkPopoverOpen = false;
+                store.getEditor()?.focus();
+              }
             }}
           />
           <button type="submit" class="btn btn-primary btn-sm">Apply</button>

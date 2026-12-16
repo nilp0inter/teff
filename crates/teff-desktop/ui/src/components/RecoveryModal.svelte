@@ -8,6 +8,7 @@
     X,
   } from "@lucide/svelte";
   import type { TeffStore } from "../state/appStore.svelte";
+  import { focusDialog } from "../ui/actions";
   import { shortId } from "../ui/format";
   import {
     buildRecoveryRequest,
@@ -78,8 +79,23 @@
   }
 </script>
 
-<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Document recovery">
-  <div class="recovery-modal">
+<!-- svelte-ignore a11y_click_events_have_key_events -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="modal-backdrop"
+  onclick={() => (store.recoveryModalOpen = false)}
+>
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="recovery-modal"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Document recovery"
+    tabindex="-1"
+    use:focusDialog={{ focus: ".mode-card" }}
+    onclick={(event) => event.stopPropagation()}
+  >
     <header class="modal-header">
       <div class="title-group">
         <div class="title-icon">

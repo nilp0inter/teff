@@ -8,6 +8,7 @@
     X,
   } from "@lucide/svelte";
   import type { TeffStore, ThemePreference } from "../state/appStore.svelte";
+  import { focusDialog } from "../ui/actions";
 
   interface Props {
     store: TeffStore;
@@ -64,6 +65,7 @@
     aria-modal="true"
     aria-label="Workspace and identity settings"
     tabindex="-1"
+    use:focusDialog={{ focus: ".modal-body input" }}
     onclick={(event) => event.stopPropagation()}
   >
     <header class="modal-header">

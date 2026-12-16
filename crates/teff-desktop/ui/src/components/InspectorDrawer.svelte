@@ -9,6 +9,7 @@
     X,
   } from "@lucide/svelte";
   import type { TeffStore } from "../state/appStore.svelte";
+  import { focusDialog } from "../ui/actions";
   import { formatSpan, shortId } from "../ui/format";
 
   interface Props {
@@ -38,7 +39,12 @@
   onclick={() => (store.inspectorDrawerOpen = false)}
 ></div>
 
-<aside class="drawer" aria-label="Document inspector">
+<aside
+  class="drawer"
+  aria-label="Document inspector"
+  tabindex="-1"
+  use:focusDialog={{ focus: ".dtab" }}
+>
   <header class="drawer-header">
     <div class="drawer-tabs" role="tablist">
       <button

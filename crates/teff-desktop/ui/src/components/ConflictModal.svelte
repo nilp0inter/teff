@@ -5,6 +5,7 @@
     MergeDiscussionChoice,
   } from "../api/types";
   import type { TeffStore } from "../state/appStore.svelte";
+  import { focusDialog } from "../ui/actions";
   import { shortId } from "../ui/format";
   import {
     bodyChoiceKey,
@@ -84,8 +85,23 @@
 </script>
 
 {#if pending !== null}
-  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Resolve merge conflicts">
-    <div class="conflict-modal">
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="modal-backdrop"
+    onclick={() => (store.conflictModalOpen = false)}
+  >
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="conflict-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Resolve merge conflicts"
+      tabindex="-1"
+      use:focusDialog={{ focus: ".choice-card, .doc-tab" }}
+      onclick={(event) => event.stopPropagation()}
+    >
       <header class="modal-header">
         <div class="modal-title-group">
           <div class="title-icon">

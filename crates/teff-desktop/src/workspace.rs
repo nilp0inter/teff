@@ -41,6 +41,7 @@ pub struct WorkspaceFileEntry {
     pub has_desync: bool,
     pub valid: bool,
     pub ambiguous: bool,
+    pub inspected: bool,
     pub modified_ms: Option<u64>,
 }
 
@@ -295,6 +296,7 @@ fn scan_dir(
             has_desync: false,
             valid: true,
             ambiguous: false,
+            inspected: true,
             modified_ms: mod_ms,
         });
         scan_dir(root, &path, depth + 1, entries, inspected_docs);
@@ -313,8 +315,9 @@ fn scan_dir(
         let mut has_desync = false;
         let mut valid = true;
         let mut ambiguous = false;
+        let inspected = *inspected_docs < MAX_INSPECTED_DOCS;
 
-        if *inspected_docs < MAX_INSPECTED_DOCS {
+        if inspected {
             *inspected_docs += 1;
             match TeffService::open_document(&path) {
                 Ok(view) => {
@@ -348,6 +351,7 @@ fn scan_dir(
             has_desync,
             valid,
             ambiguous,
+            inspected,
             modified_ms: mod_ms,
         });
     }
@@ -432,6 +436,12 @@ pub fn rename_document_impl(from: &str, to: &str) -> Result<String, CommandError
         return Err(CommandError::new(
             "io_error",
             format!("Source path does not exist: {}", from_path.display()),
+        ));
+    }
+    if !is_markdown_file(&to_path) {
+        return Err(CommandError::new(
+            "invalid_path",
+            "Renamed documents must use a .md or .markdown extension.",
         ));
     }
     if to_path.exists() {

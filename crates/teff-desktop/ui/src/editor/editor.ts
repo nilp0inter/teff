@@ -15,7 +15,6 @@ import {
   wrapIn,
 } from "prosemirror-commands";
 import { gapCursor } from "prosemirror-gapcursor";
-import { history, redo, undo } from "prosemirror-history";
 import {
   InputRule,
   inputRules,
@@ -125,6 +124,13 @@ export interface SearchMatch {
   from: number;
   to: number;
 }
+
+interface HistorySnapshot {
+  body: string;
+  selection: ByteRange | null;
+}
+
+const HISTORY_GROUP_DELAY_MS = 500;
 
 const DEFAULT_FORMAT_STATE: EditorFormatState = {
   strong: false,
@@ -320,10 +326,12 @@ class TaskListItemView implements NodeView {
         if (pos === undefined) return;
         const current = this.view.state.doc.nodeAt(pos);
         if (current === null) return;
-        const tr = this.view.state.tr.setNodeMarkup(pos, undefined, {
-          ...current.attrs,
-          checked: box.checked,
-        });
+        const tr = this.view.state.tr
+          .setNodeMarkup(pos, undefined, {
+            ...current.attrs,
+            checked: box.checked,
+          })
+          .setMeta("teffHistoryBoundary", true);
         this.view.dispatch(tr);
       });
       this.checkbox = box;
@@ -426,6 +434,10 @@ export class TeffEditor {
   private draftSuggestion: DraftSuggestionPreview | null = null;
   private inlineDraft: SuggestedEditCapture | null = null;
   private unresolved: UnresolvedAnchors = { discussions: [], proposals: [] };
+  private historyUndo: HistorySnapshot[] = [];
+  private historyRedo: HistorySnapshot[] = [];
+  private historyGroupActive = false;
+  private historyLastTime = 0;
   private readonly options: TeffEditorOptions;
 
   constructor(options: TeffEditorOptions) {
@@ -435,9 +447,24 @@ export class TeffEditor {
     this.sourceBody = options.initialBody;
     const state = this.buildState(options.initialBody);
     this.view = this.createView(state);
+    window.addEventListener("mousedown", this.handleOutsideMouseDown);
     this.emitOutline();
     this.emitFormatState();
   }
+
+  private readonly handleOutsideMouseDown = (event: MouseEvent): void => {
+    if (this.inlineDraft === null) return;
+    const target = event.target;
+    if (!(target instanceof Node)) return;
+    if (this.view.dom.contains(target)) return;
+    if (
+      target instanceof Element &&
+      target.closest(".composer-suggestion") !== null
+    ) {
+      return;
+    }
+    this.commitInlineSuggestDraft();
+  };
 
   getMode(): EditorSurfaceMode {
     return this.mode;
@@ -529,13 +556,20 @@ export class TeffEditor {
     });
   }
 
+  private undoCommand(): Command {
+    return () => this.undo();
+  }
+
+  private redoCommand(): Command {
+    return () => this.redo();
+  }
+
   private sourcePlugins(): Plugin[] {
     return [
-      history(),
       keymap({
-        "Mod-z": undo,
-        "Shift-Mod-z": redo,
-        "Mod-y": redo,
+        "Mod-z": this.undoCommand(),
+        "Shift-Mod-z": this.redoCommand(),
+        "Mod-y": this.redoCommand(),
         Enter: insertNewline,
         "Shift-Enter": insertNewline,
         Tab: insertTab,
@@ -561,11 +595,10 @@ export class TeffEditor {
         : chainCommands(goToNextCell(-1), liftListItem(itemType));
     return [
       buildMarkdownInputRules(),
-      history(),
       keymap({
-        "Mod-z": undo,
-        "Shift-Mod-z": redo,
-        "Mod-y": redo,
+        "Mod-z": this.undoCommand(),
+        "Shift-Mod-z": this.redoCommand(),
+        "Mod-y": this.redoCommand(),
         "Mod-b": markCommand("strong"),
         "Mod-i": markCommand("em"),
         "Mod-Shift-s": markCommand("strikethrough"),
@@ -832,7 +865,9 @@ export class TeffEditor {
     }
     if (this.mode !== "source") return false;
     event.preventDefault();
-    view.dispatch(view.state.tr.insertText(text).scrollIntoView());
+    this.dispatchHistoryBoundary(
+      view.state.tr.insertText(text).scrollIntoView(),
+    );
     return true;
   }
 
@@ -867,17 +902,27 @@ export class TeffEditor {
   }
 
   private dispatch(transaction: Transaction): void {
+    const beforeSelection = this.getSelectionRange();
     const oldDoc = this.view.state.doc;
     const nextState = this.view.state.apply(transaction);
     const isRemote =
       this.suppressCallbacks || transaction.getMeta("teffRemote") === true;
 
     if (this.mode === "source") {
+      const beforeBody = this.sourceBody;
       const nextBody = docToBody(nextState.doc);
-      const changed = nextBody !== this.sourceBody;
+      const changed = nextBody !== beforeBody;
       if (changed && !isRemote && this.interactionMode === "suggesting") {
-        this.interceptAsSuggestion(this.sourceBody, nextBody);
+        this.interceptAsSuggestion(beforeBody, nextBody);
         return;
+      }
+      if (changed && !isRemote) {
+        this.recordHistoryEdit(
+          beforeBody,
+          nextBody,
+          beforeSelection,
+          transaction,
+        );
       }
       this.view.updateState(nextState);
       if (changed) this.sourceBody = nextBody;
@@ -928,6 +973,14 @@ export class TeffEditor {
       return;
     }
 
+    if (change.edits.length > 0 && change.body !== this.sourceBody) {
+      this.recordHistoryEdit(
+        this.sourceBody,
+        change.body,
+        beforeSelection,
+        transaction,
+      );
+    }
     this.view.updateState(nextState);
     if (change.edits.length === 0 || change.body === this.sourceBody) {
       this.sourceMap = buildRenderedSourceMap(this.sourceBody, nextState.doc);
@@ -1312,6 +1365,8 @@ export class TeffEditor {
     const body = this.getBody();
     const preserved = this.getSelectionRange();
     this.mode = mode;
+    this.historyGroupActive = false;
+    this.historyLastTime = 0;
     this.suppressCallbacks = true;
     const oldView = this.view;
     try {
@@ -1444,17 +1499,131 @@ export class TeffEditor {
     this.view.setProps({ editable: () => this.isViewEditable() });
   }
 
+  private dispatchHistoryBoundary(transaction: Transaction): void {
+    transaction.setMeta("teffHistoryBoundary", true);
+    this.view.dispatch(transaction);
+  }
+
+  private recordHistoryEdit(
+    oldBody: string,
+    newBody: string,
+    selectionBefore: ByteRange | null,
+    transaction: Transaction,
+  ): void {
+    if (oldBody === newBody) return;
+    const now =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
+    const boundary =
+      transaction.getMeta("teffHistoryBoundary") === true;
+    const extend =
+      !boundary &&
+      this.historyGroupActive &&
+      now - this.historyLastTime <= HISTORY_GROUP_DELAY_MS;
+    if (!extend) {
+      this.historyUndo.push({ body: oldBody, selection: selectionBefore });
+      if (this.historyUndo.length > 300) this.historyUndo.shift();
+    }
+    this.historyRedo = [];
+    this.historyGroupActive = true;
+    this.historyLastTime = now;
+  }
+
+  private restoreHistorySnapshot(snapshot: HistorySnapshot): void {
+    const beforeBody = this.getBody();
+    const changed = beforeBody !== snapshot.body;
+    this.sourceBody = snapshot.body;
+    this.suppressCallbacks = true;
+    try {
+      if (this.mode === "source") {
+        const paragraph = bodyToDoc(snapshot.body).firstChild;
+        if (paragraph === null) return;
+        const state = this.view.state;
+        const transaction = state.tr
+          .replaceWith(0, state.doc.content.size, paragraph)
+          .setMeta("teffRemote", true);
+        const text = snapshot.body;
+        const fromUtf16 =
+          snapshot.selection === null
+            ? 0
+            : utf8OffsetToUtf16(text, snapshot.selection.start);
+        const toUtf16 =
+          snapshot.selection === null
+            ? fromUtf16
+            : utf8OffsetToUtf16(text, snapshot.selection.end);
+        const from = Math.min(Math.max(fromUtf16 ?? 0, 0), text.length);
+        const to = Math.min(Math.max(toUtf16 ?? from, from), text.length);
+        transaction.setSelection(
+          TextSelection.create(transaction.doc, 1 + from, 1 + to),
+        );
+        this.view.dispatch(transaction);
+      } else {
+        const freshDoc = parseRenderedMarkdown(snapshot.body);
+        const freshMap = buildRenderedSourceMap(snapshot.body, freshDoc);
+        this.sourceMap = freshMap;
+        const state = this.view.state;
+        const transaction = state.tr
+          .replaceWith(
+            0,
+            state.doc.content.size,
+            freshDoc.content,
+          )
+          .setMeta("teffRemote", true);
+        const mapped =
+          snapshot.selection === null
+            ? null
+            : renderedRangeForSourceBytes(freshMap, snapshot.selection);
+        if (mapped !== null) {
+          transaction.setSelection(
+            TextSelection.create(transaction.doc, mapped.from, mapped.to),
+          );
+        } else {
+          transaction.setSelection(Selection.atStart(transaction.doc));
+        }
+        this.view.dispatch(transaction);
+      }
+    } finally {
+      this.suppressCallbacks = false;
+    }
+    if (changed) this.options.onChange(snapshot.body);
+    this.emitOutline();
+    this.emitSelection();
+    this.emitFormatState();
+  }
+
   private runRenderedCommand(command: Command): boolean {
     if (this.mode !== "rendered") return false;
-    return command(this.view.state, this.view.dispatch, this.view);
+    const dispatch = (transaction: Transaction): void => {
+      this.dispatchHistoryBoundary(transaction);
+    };
+    return command(this.view.state, dispatch, this.view);
   }
 
   undo(): boolean {
-    return undo(this.view.state, this.view.dispatch);
+    const previous = this.historyUndo.pop();
+    if (previous === undefined) return false;
+    const current: HistorySnapshot = {
+      body: this.getBody(),
+      selection: this.getSelectionRange(),
+    };
+    this.historyRedo.push(current);
+    this.historyGroupActive = false;
+    this.historyLastTime = 0;
+    this.restoreHistorySnapshot(previous);
+    return true;
   }
 
   redo(): boolean {
-    return redo(this.view.state, this.view.dispatch);
+    const next = this.historyRedo.pop();
+    if (next === undefined) return false;
+    const current: HistorySnapshot = {
+      body: this.getBody(),
+      selection: this.getSelectionRange(),
+    };
+    this.historyUndo.push(current);
+    this.historyGroupActive = false;
+    this.historyLastTime = 0;
+    this.restoreHistorySnapshot(next);
+    return true;
   }
 
   toggleMark(name: "strong" | "em" | "code" | "strikethrough"): boolean {
@@ -1479,7 +1648,7 @@ export class TeffEditor {
     const { $from } = this.view.state.selection;
     if ($from.parent.type !== RENDERED_SCHEMA.nodes.code_block) return false;
     const pos = $from.before($from.depth);
-    this.view.dispatch(
+    this.dispatchHistoryBoundary(
       this.view.state.tr.setNodeMarkup(pos, undefined, {
         ...$from.parent.attrs,
         params: language.trim(),
@@ -1518,7 +1687,7 @@ export class TeffEditor {
       if (node.type === itemType) {
         const pos = $from.before(depth);
         const current = node.attrs["checked"] as boolean | null;
-        this.view.dispatch(
+        this.dispatchHistoryBoundary(
           state.tr.setNodeMarkup(pos, undefined, {
             ...node.attrs,
             checked: current === null ? false : null,
@@ -1534,7 +1703,7 @@ export class TeffEditor {
     for (let depth = nextFrom.depth; depth > 0; depth -= 1) {
       const node = nextFrom.node(depth);
       if (node.type === itemType) {
-        this.view.dispatch(
+        this.dispatchHistoryBoundary(
           nextState.tr.setNodeMarkup(nextFrom.before(depth), undefined, {
             ...node.attrs,
             checked: false,
@@ -1565,7 +1734,9 @@ export class TeffEditor {
     if (this.mode !== "rendered") return false;
     const hr = RENDERED_SCHEMA.nodes.horizontal_rule;
     if (hr === undefined) return false;
-    this.view.dispatch(this.view.state.tr.replaceSelectionWith(hr.create()));
+    this.dispatchHistoryBoundary(
+      this.view.state.tr.replaceSelectionWith(hr.create()),
+    );
     return true;
   }
 
@@ -1598,7 +1769,7 @@ export class TeffEditor {
       rowType.create(null, headerCells),
       ...bodyRows,
     ]);
-    this.view.dispatch(
+    this.dispatchHistoryBoundary(
       this.view.state.tr.replaceSelectionWith(tableNode).scrollIntoView(),
     );
     return true;
@@ -1633,20 +1804,22 @@ export class TeffEditor {
       if (from === to) return false;
       const transaction = state.tr.removeMark(from, to, linkType);
       if (!transaction.docChanged) return false;
-      this.view.dispatch(transaction);
+      this.dispatchHistoryBoundary(transaction);
       return true;
     }
     if (from === to) {
       const textNode = RENDERED_SCHEMA.text(trimmed, [
         linkType.create({ href: trimmed, title: null }),
       ]);
-      this.view.dispatch(state.tr.replaceSelectionWith(textNode, false));
+      this.dispatchHistoryBoundary(
+        state.tr.replaceSelectionWith(textNode, false),
+      );
       return true;
     }
     const tr = state.tr
       .removeMark(from, to, linkType)
       .addMark(from, to, linkType.create({ href: trimmed, title: null }));
-    this.view.dispatch(tr);
+    this.dispatchHistoryBoundary(tr);
     return true;
   }
 
@@ -1676,7 +1849,7 @@ export class TeffEditor {
     const tr = this.view.state.tr
       .insertText(replacement, match.from, match.to)
       .scrollIntoView();
-    this.view.dispatch(tr);
+    this.dispatchHistoryBoundary(tr);
     return true;
   }
 
@@ -1685,6 +1858,7 @@ export class TeffEditor {
   }
 
   destroy(): void {
+    window.removeEventListener("mousedown", this.handleOutsideMouseDown);
     this.view.destroy();
   }
 }

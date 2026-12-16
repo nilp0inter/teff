@@ -399,6 +399,7 @@ export interface WorkspaceFileEntry {
   has_desync: boolean;
   valid: boolean;
   ambiguous: boolean;
+  inspected: boolean;
   modified_ms: number | null;
 }
 

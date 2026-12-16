@@ -507,10 +507,26 @@ export class TeffStore {
   }
 
   async renameFile(fromPath: string, newName: string): Promise<boolean> {
-    const clean = newName.trim();
+    let clean = newName.trim();
     if (clean.length === 0) return false;
+    if (!/\.(md|markdown)$/i.test(clean)) {
+      clean += ".md";
+    }
     const parent = dirname(fromPath);
     const target = `${parent}/${clean}`;
+    if (normalizePath(target) === normalizePath(fromPath)) {
+      return true;
+    }
+    const collision = this.workspace?.entries.find(
+      (entry) => normalizePath(entry.path) === normalizePath(target),
+    );
+    if (collision !== undefined) {
+      this.pushToast(
+        "error",
+        `Rename failed: Destination already exists: ${clean}`,
+      );
+      return false;
+    }
     try {
       if (normalizePath(this.documentPath) === normalizePath(fromPath)) {
         await this.flushDirectEdits();
@@ -589,6 +605,9 @@ export class TeffStore {
     this.selectedDiscussionId = null;
     this.lastRecoveryReceipt = null;
     this.linkPopoverOpen = false;
+    this.syncPopoverOpen = false;
+    this.inspectorDrawerOpen = false;
+    this.findBarOpen = false;
     this.busy = true;
     this.busyLabel = "Opening...";
     try {
@@ -809,6 +828,7 @@ export class TeffStore {
       this.unresolvedProposalIds = new Set(unresolved.proposals);
       this.outline = this.editor.getOutline();
       this.formatState = this.editor.getFormatState();
+      this.editor.focus();
     }
   }
 
@@ -980,6 +1000,7 @@ export class TeffStore {
     this.draftComment = null;
     const created = next.discussions.find((d) => !prevIds.has(d.id));
     if (created) this.selectDiscussion(created.id, false);
+    this.editor?.focus();
     return true;
   }
 
@@ -1016,6 +1037,7 @@ export class TeffStore {
     if (next === null) return false;
     const created = next.discussions.find((d) => !prevIds.has(d.id));
     if (created) this.selectDiscussion(created.id, false);
+    this.editor?.focus();
     return true;
   }
 
@@ -1052,6 +1074,7 @@ export class TeffStore {
         }),
       "Discussion resolved",
     );
+    if (next !== null) this.editor?.focus();
     return next !== null;
   }
 
@@ -1138,17 +1161,20 @@ export class TeffStore {
           if (this.repoPath.length > 0) {
             void this.refreshGitStatusInternal(this.repoPath);
           }
+          this.editor?.focus();
           this.pushToast("success", "Suggestion accepted and applied", 2400);
           return true;
         } catch (applyErr) {
           // Decision succeeded even if apply was refused (e.g. partial overlap).
           await this.applyLoadedView(afterDecide, true);
+          this.editor?.focus();
           this.showError(applyErr, "Approved, but could not apply automatically");
           return false;
         }
       }
 
       await this.applyLoadedView(afterDecide, true);
+      this.editor?.focus();
       this.pushToast("info", "Approval recorded (cannot auto-apply yet)", 3200);
       return true;
     } catch (error) {
@@ -1205,6 +1231,7 @@ export class TeffStore {
       },
       labels[decision],
     );
+    if (next !== null) this.editor?.focus();
     return next !== null;
   }
 
@@ -1217,6 +1244,7 @@ export class TeffStore {
         }),
       "Accepted suggestion applied",
     );
+    if (next !== null) this.editor?.focus();
     return next !== null;
   }
 

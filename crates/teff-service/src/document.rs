@@ -1020,28 +1020,31 @@ impl LoadedDocument {
             self.ensure_body_range_not_quarantined(edit.start, edit.end)?;
             previous_end = edit.end;
         }
-        if self.format.markers().iter().any(|marker| {
-            ordered
-                .iter()
-                .any(|edit| marker.body_offset > edit.start && marker.body_offset < edit.end)
-        }) {
-            return Err(ServiceError::InvalidInput(
-                "body edit range contains a discussion marker".to_owned(),
-            ));
-        }
         let mut markers = self
             .format
             .markers()
             .iter()
             .map(|marker| {
-                let mut offset = marker.body_offset as isize;
+                let original = marker.body_offset;
+                let mut delta_before = 0isize;
+                let mut mapped = None;
                 for edit in &ordered {
-                    if edit.end <= marker.body_offset {
-                        offset +=
-                            edit.replacement.len() as isize - (edit.end - edit.start) as isize;
+                    let delta = edit.replacement.len() as isize - (edit.end - edit.start) as isize;
+                    if edit.end <= original {
+                        delta_before += delta;
+                    } else if edit.start < original && original < edit.end {
+                        mapped = Some(
+                            (edit.start as isize + delta_before + edit.replacement.len() as isize)
+                                .max(0) as usize,
+                        );
+                        break;
+                    } else if edit.start >= original {
+                        break;
                     }
                 }
-                (marker.id.clone(), offset.max(0) as usize)
+                let offset =
+                    mapped.unwrap_or_else(|| (original as isize + delta_before).max(0) as usize);
+                (marker.id.clone(), offset)
             })
             .collect::<Vec<_>>();
         markers.sort_by_key(|(_, offset)| *offset);

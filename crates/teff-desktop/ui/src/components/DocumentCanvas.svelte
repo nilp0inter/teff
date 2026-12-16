@@ -129,6 +129,11 @@
     requestAnimationFrame(reportAnchors);
   });
 
+  function closeFind(): void {
+    store.findBarOpen = false;
+    store.getEditor()?.focus();
+  }
+
   function runSearch(): void {
     if (editor === null || searchQuery.trim().length === 0) {
       matches = [];
@@ -290,7 +295,11 @@
           oninput={runSearch}
           onkeydown={(event) => {
             if (event.key === "Enter") stepMatch(event.shiftKey ? -1 : 1);
-            if (event.key === "Escape") store.findBarOpen = false;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              closeFind();
+            }
           }}
         />
         <span class="match-count">
@@ -316,7 +325,7 @@
           type="button"
           class="icon-btn"
           title="Close find bar"
-          onclick={() => (store.findBarOpen = false)}
+          onclick={closeFind}
         >
           <X size={14} />
         </button>
@@ -330,6 +339,11 @@
             bind:value={replaceQuery}
             onkeydown={(event) => {
               if (event.key === "Enter") replaceCurrent();
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                closeFind();
+              }
             }}
           />
           <button

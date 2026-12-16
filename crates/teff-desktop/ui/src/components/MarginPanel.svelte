@@ -20,6 +20,7 @@
   let { store, anchorTops }: Props = $props();
 
   let commentDraftText = $state("");
+  let lastCommentDraftKey = $state<string | null>(null);
   let suggestionReplacement = $state("");
   let suggestionReason = $state("");
   let suggestionComment = $state("");
@@ -27,6 +28,15 @@
   let lastPopoverDraftKey = $state<string | null>(null);
   let submitting = $state(false);
   let listHost = $state<HTMLDivElement | null>(null);
+  let stackHost = $state<HTMLDivElement | null>(null);
+  let cardHeights = $state<Record<string, number>>({});
+  let layoutMetrics = $state({
+    canvasTop: 0,
+    canvasScrollTop: 0,
+    marginTop: 0,
+    marginScrollTop: 0,
+    stackTop: 0,
+  });
 
   // Sync draft suggestion input when a new capture starts or updates inline.
   // Only focus the sidebar textarea ONCE when a popover suggestion opens —
@@ -59,6 +69,121 @@
       `[data-card-discussion-id="${selectedId}"]`,
     );
     card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+
+  $effect(() => {
+    const draft = store.draftComment;
+    if (draft === null) {
+      lastCommentDraftKey = null;
+      commentDraftText = "";
+      return;
+    }
+    const key = `${draft.range.start}:${draft.range.end}`;
+    if (lastCommentDraftKey !== key) {
+      lastCommentDraftKey = key;
+      commentDraftText = "";
+    }
+  });
+
+  $effect(() => {
+    if (store.draftSuggestion?.source !== "popover") return undefined;
+    const handleOutside = (event: MouseEvent): void => {
+      if (
+        event.target instanceof Element &&
+        event.target.closest(".composer-suggestion") !== null
+      ) {
+        return;
+      }
+      store.cancelDraftSuggestion();
+    };
+    window.addEventListener("mousedown", handleOutside);
+    return () => window.removeEventListener("mousedown", handleOutside);
+  });
+
+  $effect(() => {
+    void store.view;
+    void store.draftComment;
+    void store.draftSuggestion;
+    void store.surfaceMode;
+    void store.interactionMode;
+    void filteredDiscussions;
+    if (listHost === null) return undefined;
+    const canvasScroller =
+      document.querySelector<HTMLElement>(".canvas-scroll");
+    const updateMetrics = (): void => {
+      if (listHost === null) return;
+      const marginRect = listHost.getBoundingClientRect();
+      const canvasRect = canvasScroller?.getBoundingClientRect();
+      const stackRect = stackHost?.getBoundingClientRect();
+      const next = {
+        canvasTop: canvasRect?.top ?? 0,
+        canvasScrollTop: canvasScroller?.scrollTop ?? 0,
+        marginTop: marginRect.top,
+        marginScrollTop: listHost.scrollTop,
+        stackTop:
+          stackRect === undefined
+            ? 0
+            : stackRect.top - marginRect.top + listHost.scrollTop,
+      };
+      if (
+        next.canvasTop !== layoutMetrics.canvasTop ||
+        next.canvasScrollTop !== layoutMetrics.canvasScrollTop ||
+        next.marginTop !== layoutMetrics.marginTop ||
+        next.marginScrollTop !== layoutMetrics.marginScrollTop ||
+        next.stackTop !== layoutMetrics.stackTop
+      ) {
+        layoutMetrics = next;
+      }
+    };
+    const onScroll = (): void => updateMetrics();
+    canvasScroller?.addEventListener("scroll", onScroll, { passive: true });
+    listHost.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(onScroll)
+        : null;
+    observer?.observe(listHost);
+    if (stackHost !== null) observer?.observe(stackHost);
+    if (canvasScroller !== null) observer?.observe(canvasScroller);
+    const raf = requestAnimationFrame(updateMetrics);
+    return () => {
+      cancelAnimationFrame(raf);
+      canvasScroller?.removeEventListener("scroll", onScroll);
+      listHost?.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+      observer?.disconnect();
+    };
+  });
+
+  $effect(() => {
+    void filteredDiscussions;
+    void anchorTops;
+    void store.draftComment;
+    void store.draftSuggestion;
+    if (listHost === null) return undefined;
+    const raf = requestAnimationFrame(() => {
+      if (listHost === null) return;
+      const next: Record<string, number> = {};
+      let changed = false;
+      for (const slot of listHost.querySelectorAll<HTMLElement>(
+        ".card-slot",
+      )) {
+        const id = slot.dataset["cardSlotId"];
+        if (id === undefined) continue;
+        const target = slot.querySelector<HTMLElement>(".card") ?? slot;
+        const height = Math.ceil(target.getBoundingClientRect().height);
+        next[id] = height;
+        if (cardHeights[id] !== height) changed = true;
+      }
+      if (
+        changed ||
+        Object.keys(next).length !== Object.keys(cardHeights).length
+      ) {
+        cardHeights = next;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
   });
 
   function needsAttention(d: DiscussionView): boolean {
@@ -94,6 +219,37 @@
       }
       return left.anchor.marker_endpoint - right.anchor.marker_endpoint;
     });
+  });
+
+  const slotLayout = $derived.by(() => {
+    const tops: Record<string, number> = {};
+    let cursor = 0;
+    let maxBottom = 0;
+    const gap = 10;
+    for (const discussion of filteredDiscussions) {
+      const anchorDocTop = anchorTops[discussion.id];
+      let desired: number | null = null;
+      if (anchorDocTop !== undefined) {
+        const anchorViewportTop =
+          layoutMetrics.canvasTop +
+          anchorDocTop -
+          layoutMetrics.canvasScrollTop;
+        const desiredInScroll =
+          anchorViewportTop -
+          layoutMetrics.marginTop +
+          layoutMetrics.marginScrollTop;
+        desired = desiredInScroll - layoutMetrics.stackTop;
+      }
+      const height = cardHeights[discussion.id] ?? 0;
+      const top = Math.max(
+        0,
+        Math.round(desired === null ? cursor : Math.max(cursor, desired)),
+      );
+      tops[discussion.id] = top;
+      cursor = top + height + (height > 0 ? gap : 0);
+      maxBottom = Math.max(maxBottom, top + height);
+    }
+    return { tops, height: Math.max(0, maxBottom) };
   });
 
   const filters = $derived.by<Array<{ id: MarginFilter; label: string; count?: number }>>(() => {
@@ -210,7 +366,10 @@
               event.preventDefault();
               void submitComment();
             } else if (event.key === "Escape") {
+              event.preventDefault();
+              commentDraftText = "";
               store.cancelDraftComment();
+              store.getEditor()?.focus();
             }
           }}
         ></textarea>
@@ -229,6 +388,7 @@
             onclick={() => {
               commentDraftText = "";
               store.cancelDraftComment();
+              store.getEditor()?.focus();
             }}
           >
             Cancel
@@ -311,6 +471,16 @@
               };
             }
           }}
+          onkeydown={(event) => {
+            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+              event.preventDefault();
+              void submitSuggestion();
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              store.cancelDraftSuggestion();
+              store.getEditor()?.focus();
+            }
+          }}
         />
 
         <div class="composer-actions">
@@ -354,13 +524,23 @@
         {/if}
       </div>
     {:else}
-      <div class="cards-stack">
+      <div
+        class="cards-stack"
+        bind:this={stackHost}
+        style:min-height={`${slotLayout.height}px`}
+      >
         {#each filteredDiscussions as discussion (discussion.id)}
-          <DiscussionCard
-            {store}
-            {discussion}
-            selected={discussion.id === store.selectedDiscussionId}
-          />
+          <div
+            class="card-slot"
+            data-card-slot-id={discussion.id}
+            style:top={`${slotLayout.tops[discussion.id] ?? 0}px`}
+          >
+            <DiscussionCard
+              {store}
+              {discussion}
+              selected={discussion.id === store.selectedDiscussionId}
+            />
+          </div>
         {/each}
       </div>
     {/if}
@@ -447,9 +627,15 @@
   }
 
   .cards-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+    position: relative;
+    flex: 0 0 auto;
+    min-height: 0;
+  }
+
+  .card-slot {
+    position: absolute;
+    left: 0;
+    right: 0;
   }
 
   .composer-card {

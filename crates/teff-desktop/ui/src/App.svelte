@@ -44,7 +44,7 @@
       return;
     }
 
-    if (mod && event.key.toLowerCase() === "s") {
+    if (mod && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "s") {
       event.preventDefault();
       void store.flushDirectEdits().then((ok) => {
         if (ok) store.pushToast("info", "All changes saved to disk", 1800);
@@ -55,6 +55,10 @@
     if (event.key === "Escape") {
       if (store.quickSwitcherOpen) {
         store.quickSwitcherOpen = false;
+      } else if (store.conflictModalOpen) {
+        store.conflictModalOpen = false;
+      } else if (store.recoveryModalOpen) {
+        store.recoveryModalOpen = false;
       } else if (store.syncPopoverOpen) {
         store.syncPopoverOpen = false;
       } else if (store.inspectorDrawerOpen) {
@@ -63,8 +67,10 @@
         store.settingsModalOpen = false;
       } else if (store.linkPopoverOpen) {
         store.linkPopoverOpen = false;
+        store.getEditor()?.focus();
       } else if (store.findBarOpen) {
         store.findBarOpen = false;
+        store.getEditor()?.focus();
       }
     }
   }
