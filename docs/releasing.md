@@ -19,10 +19,11 @@ Pull requests and pushes to `main` run three job groups:
 |---|---|
 | Rust checks | `cargo fmt --check`, `cargo clippy -- -D warnings`, workspace tests, workspace build, and `teff check --strict` |
 | Frontend checks | `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm test`, and `pnpm build` |
-| Desktop bundle | Linux `.deb`, `.rpm`, and `.AppImage` on Ubuntu 22.04; universal macOS `.dmg` on macOS 14 |
+| Desktop bundle | Linux `.deb`, `.rpm`, and `.AppImage` on Ubuntu 22.04; universal macOS `.dmg` on macOS 15 |
 
 The bundle job uploads temporary workflow artifacts for 7 days. It does not
-sign or publish them.
+publish a release. CI uses ad hoc signing on macOS. Both workflows mount the
+DMG and check the app signature and the Intel and Apple Silicon architectures.
 
 ## Browser demo
 
@@ -80,10 +81,11 @@ certificate and notarized. Add these repository secrets under
 | `APPLE_PASSWORD` | App-specific password for that Apple ID |
 | `APPLE_TEAM_ID` | Apple Developer team ID |
 
-If `APPLE_CERTIFICATE` is absent, the release workflow builds an unsigned
-macOS bundle and emits a warning. Gatekeeper blocks unsigned apps on other
-machines. If `APPLE_CERTIFICATE` is present, all five companion secrets must
-also be present; the workflow fails before building if one is missing.
+If `APPLE_CERTIFICATE` is absent, Tauri uses an ad hoc signature (`-`).
+This signature does not identify the developer. Apple does not notarize this
+build. Gatekeeper can block the first launch. The release notes link to
+[Apple’s instructions](https://support.apple.com/guide/mac-help/mh40616/mac).
+If `APPLE_CERTIFICATE` is present, the workflow requires all five companion secrets.
 
 Linux builds need no repository secrets. The workflow uses the automatic
 `GITHUB_TOKEN` with `contents: write` only in the `publish` job.

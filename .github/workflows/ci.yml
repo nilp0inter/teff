@@ -138,7 +138,7 @@ jobs:
             os: ubuntu-22.04
             artifact: teff-linux-x86_64
           - label: macOS universal
-            os: macos-14
+            os: macos-15
             artifact: teff-macos-universal
     steps:
       - name: Check out repository
@@ -203,9 +203,11 @@ jobs:
       - name: Build macOS bundle
         if: runner.os == 'macOS'
         working-directory: crates/teff-desktop
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
         run: |
           rm -rf target/universal-apple-darwin/release/bundle
-          ui/node_modules/.bin/tauri build --ci --no-sign --target universal-apple-darwin --bundles dmg
+          ui/node_modules/.bin/tauri build --ci --target universal-apple-darwin --bundles dmg
 
       - name: Stage Linux installers
         if: runner.os == 'Linux'
@@ -220,7 +222,7 @@ jobs:
         run: |
           mkdir -p dist
           find target/universal-apple-darwin/release/bundle -type f -name '*.dmg' -exec cp -v {} dist/ \;
-          test -n "$(ls -A dist)"
+          bash .github/scripts/verify-macos-dmg.sh dist/*.dmg
           ls -lh dist
 
       - name: Upload installers

@@ -26,8 +26,17 @@ Open [the local demo](http://127.0.0.1:1420/) in your browser.
 
 ## Run the desktop app
 
-The desktop app works with your own files. On Linux, the Nix development
-shell supplies the build tools and system libraries.
+[Download Teff](https://github.com/nilp0inter/teff/releases/latest) to review your own files.
+
+- **Linux x86_64:** Choose the `.deb`, `.rpm`, or `.AppImage` for your system.
+- **macOS:** The `.dmg` supports Apple Silicon and Intel Macs. Drag Teff to Applications.
+
+Teff v0.1.0 uses an ad hoc signature on macOS. Apple has not notarized this build.
+If Gatekeeper blocks the first launch, see [Apple’s instructions](https://support.apple.com/guide/mac-help/mh40616/mac).
+
+### Build from source
+
+On Linux, the Nix development shell supplies the build tools and system libraries.
 
 If you run the demo locally, stop it with `Ctrl+C` to free port `1420`.
 

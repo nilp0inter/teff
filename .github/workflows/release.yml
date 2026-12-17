@@ -73,7 +73,7 @@ jobs:
             os: ubuntu-22.04
             artifact: teff-linux-x86_64
           - label: macOS universal
-            os: macos-14
+            os: macos-15
             artifact: teff-macos-universal
     steps:
       - name: Check out repository
@@ -156,8 +156,9 @@ jobs:
               fi
             done
           else
-            echo "::warning::Apple signing secrets are not configured; building unsigned macOS bundle"
-            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            echo "::notice::Using ad hoc signing without Apple notarization"
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            export APPLE_SIGNING_IDENTITY="-"
           fi
           rm -rf target/universal-apple-darwin/release/bundle
           ui/node_modules/.bin/tauri build --ci --target universal-apple-darwin --bundles dmg
@@ -175,7 +176,7 @@ jobs:
         run: |
           mkdir -p dist
           find target/universal-apple-darwin/release/bundle -type f -name '*.dmg' -exec cp -v {} dist/ \;
-          test -n "$(ls -A dist)"
+          bash .github/scripts/verify-macos-dmg.sh dist/*.dmg
           ls -lh dist
 
       - name: Upload installers
@@ -203,6 +204,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          AD_HOC: ${{ secrets.APPLE_CERTIFICATE == '' }}
+          AD_HOC_NOTES: |
+            Download the `.deb`, `.rpm`, or `.AppImage` for Linux x86_64.
+            The `.dmg` supports Apple Silicon and Intel Macs.
+
+            **macOS:** Teff uses an ad hoc signature. Apple has not notarized this build.
+            Gatekeeper can block the first launch. If you trust this download, follow
+            [Apple’s instructions for opening an unverified app](https://support.apple.com/guide/mac-help/mh40616/mac).
         run: |
           set -euo pipefail
           for ext in deb rpm AppImage dmg; do
@@ -218,17 +227,17 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" dist/* \
               --repo "$GITHUB_REPOSITORY" \
               --clobber
-          elif [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            gh release create "$GITHUB_REF_NAME" dist/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Teff $GITHUB_REF_NAME" \
-              --generate-notes \
-              --verify-tag \
-              --prerelease
           else
+            options=()
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              options+=(--prerelease)
+            fi
+            if [[ "$AD_HOC" == true ]]; then
+              options+=(--notes "$AD_HOC_NOTES")
+            fi
             gh release create "$GITHUB_REF_NAME" dist/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "Teff $GITHUB_REF_NAME" \
               --generate-notes \
-              --verify-tag
+              --verify-tag "${options[@]}"
           fi

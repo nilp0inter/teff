@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://nilp0inter.github.io/teff/"><strong>Try Teff in your browser</strong></a> ·
-  <a href="docs/user-guide.md#run-the-desktop-app">Run the desktop app</a> ·
+  <a href="https://github.com/nilp0inter/teff/releases/latest">Download for Linux or macOS</a> ·
   <a href="docs/README.md">Documentation</a>
 </p>
 
