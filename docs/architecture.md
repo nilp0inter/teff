@@ -174,24 +174,50 @@ history invariants.
 
 ## Approved decision boundaries
 
-- **D1:** body `B` removes Teff markers and whole Teff footnotes, preserves
-  ordinary bytes/footnotes, and captures marker endpoints. Anchors bind backward
-  byte count and fragment SHA-1, never absolute position or surrounding context.
-- **D2a:** public view keeps markers and summaries, hides metadata; body `B` is
-  separate and removes Teff elements.
-- **D3a/D4a:** one footnote per independent discussion; discussion status is
-  separate from proposal verdicts; resolve retains marker/history; unseen reply
-  reopens.
-- **D5d:** accepted effects derive supersession, retain explicit conflicts
-  without an automatic winner, apply identical effects once with contributors,
-  and keep desynced overlapping discussions.
-- **D6/D7/D12:** Git signs commit snapshots externally; UI/MCP share validated
-  operations; external Markdown edits are allowed; system Git CLI is used.
-- **D8/D11:** one unsigned SHA-1 Merkle root per discussion, no shared root;
-  SHA-1 is not collision-resistant.
-- **D9b/D10:** quarantine before mutation, explicit recovery, read-only offline
-  `teff check`.
-- **D13b:** Tauri with bundled ProseMirror/TypeScript editor.
+### Document format and integrity
 
-See `docs/integrity.md`, `docs/merge-semantics.md`, and
-`docs/verification.md` for the corresponding semantic and evidence details.
+- **D1:** The parser removes Teff markers and footnotes from body `B` but keeps
+  ordinary Markdown and footnotes. It records each marker endpoint. Anchors
+  store only the selected byte count and fragment SHA-1, not the absolute position.
+- **D2a:** Each [footnote](format.md#canonical-layout) starts with a readable
+  summary. The public view keeps markers and summaries but hides XML metadata.
+- **D8:** Each discussion has one unsigned Merkle root. There is no shared
+  root. A change affects only the roots of the discussions it modifies.
+- **D11:** Fragment digests and Merkle roots use SHA-1. Any writer can
+  recompute a root. See [threat model limits](integrity.md#limitations-and-threat-model).
+
+### Review and merge
+
+- **D3a:** Each independent discussion has one footnote. Discussion status
+  is separate from the decision to accept, reject, or withdraw a proposal.
+- **D4a:** Resolution keeps the marker and history. A concurrent reply that the
+  reviewer did not see reopens the discussion. Teff does not remove resolved
+  discussions automatically. See [publication and overlap limits](merge-semantics.md#unsettled-policies-and-limits).
+- **D5d:** An accepted change supersedes incompatible pending alternatives
+  for the same occurrence without a rejection. Independent incompatible
+  acceptances remain explicit conflicts. Teff applies identical changes to the
+  same target once and retains all contributors. An unexplained target change
+  causes desynchronization but preserves overlapping comments.
+
+### Validation and recovery
+
+- **D7:** The editor and MCP server use the same validated operations.
+  External Markdown edits are valid. A stale selection blocks application of
+  a suggestion, not access to the discussion. Git signatures do not override validation.
+- **D9b:** Before each write, Teff checks the [quarantine rules](integrity.md#quarantine-semantics-and-edit-barriers).
+  Edits must preserve corrupt bytes. Ambiguous boundaries block ordinary writes.
+  Corruption blocks commits until [explicit recovery](recovery.md), but
+  desynchronization does not. Recovery has no default mode. It requires the
+  current content token, a nonempty actor, and a nonempty reason.
+- **D10:** The [offline checker](cli.md) uses the same integrity rules.
+  It never writes, repairs, signs, or commits. Open discussions and pending
+  suggestions pass. Exit codes are `0` for success, `1` for invalid metadata,
+  and `2` for unreadable input or no paths. `--strict` treats desynchronization
+  as a failure.
+
+### Git and desktop
+
+- **D6:** Git signs a commit snapshot. Teff embeds no signatures.
+  A signature does not identify each reviewer or prove that the author used Teff.
+- **D12:** Teff uses the [system Git command](git-workflow.md) instead of a linked library.
+- **D13b:** The desktop app uses Tauri and a bundled TypeScript editor with ProseMirror.

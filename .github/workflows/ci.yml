@@ -102,8 +102,30 @@ jobs:
       - name: Test frontend
         run: pnpm test
 
-      - name: Build frontend
-        run: pnpm build
+      - name: Build browser demo
+        run: pnpm build --base=./
+
+      - name: Upload browser demo
+        if: github.ref == 'refs/heads/main' && github.repository == 'nilp0inter/teff'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: crates/teff-desktop/ui/dist
+
+  demo:
+    name: Publish browser demo
+    if: github.ref == 'refs/heads/main' && github.repository == 'nilp0inter/teff'
+    needs: frontend
+    runs-on: ubuntu-22.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   desktop-bundle:
     name: Desktop bundle (${{ matrix.label }})

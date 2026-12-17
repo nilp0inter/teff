@@ -8,9 +8,7 @@ guaranteed and unguaranteed consequences; `model/TEST_PLAN.md` and
 `model/FUNCTIONAL_SCENARIOS.md` describe property/adversarial oracles and
 accepted/unsettled scenarios.
 
-This document describes what the repository contains and what its artifacts
-claim. The observed results quoted at the end are recorded in `README.md`; they
-were not rerun during this documentation pass.
+For the commands to run these checks, see [Development](development.md#checks-and-contribution-gates).
 
 ## Lean 4 model
 
@@ -409,10 +407,10 @@ corpus preserves event laws.
 smoke runs used `cargo-fuzz` with `--sanitizer none` and `RUSTC_BOOTSTRAP=1`.
 Those smoke runs are not the checked proof; deterministic regression tests are.
 
-## Recorded observed verification results
+## Historical verification results
 
-`README.md` records these observed results (not rerun in this documentation-only
-pass):
+These results describe an earlier local run, not the current revision.
+For results by revision, see the [CI runs](https://github.com/nilp0inter/teff/actions/workflows/ci.yml).
 
 - All five Lean 4 model files (`model/Integrity.lean`, `model/Merkle.lean`,
   `model/Recovery.lean`, `model/Review.lean`, `model/Selection.lean`) exited 0.
@@ -446,6 +444,3 @@ pass):
 - The `TEST_PLAN.md` adversarial matrix and metamorphic relations are normative
   specifications; not every cell/relation has a dedicated test, though many are
   represented in property tests, fixtures, fuzz oracles, and integration tests.
-- `README.md` also records "No commit has been created. The current preview app
-  is running." at the time those results were written; that status is outside
-  this documentation's scope.

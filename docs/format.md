@@ -9,6 +9,11 @@ always returns the original bytes.
 Each discussion has one inline marker and one footnote definition at the end of
 the document.
 
+The [complete Markdown example](../crates/teff-format/tests/fixtures/valid.md?plain=1)
+contains two discussions. The first marker follows `First claim`. The second
+follows `Café`. The definitions appear in ID order, not marker order.
+The anchor for `Café` counts five UTF-8 bytes for four characters.
+
 Marker syntax (one token):
 
 ```text

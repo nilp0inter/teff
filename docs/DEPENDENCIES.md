@@ -107,4 +107,14 @@ for supported toolchains, and triage.
 
 - `fs2` is intentionally not used: its last crates.io release was 0.4.3 on 2018-01-06; `fs4` is the maintained fork. `fs4` locks are advisory and do not replace atomic writes.
 - `libfuzzer-sys` is confined to the separate `fuzz/` workspace; `cargo-fuzz` or `afl` are not root workspace dependencies.
-- No direct dependency is added for Merkle roots, Teff parsing/serialization, Git command execution, or editor synchronization; those are project-owned logic.
+
+## What Teff implements
+
+Libraries supply the underlying operations. Teff defines the rules that connect
+them across the [workspace crates](architecture.md#workspace-and-crate-boundaries):
+
+- The Markdown and XML codec preserves the original bytes, including malformed regions.
+- Each discussion has its own Merkle leaf format, schema binding, and quarantine rules.
+- The review history ties decisions to exact proposal versions and defines conflicts and supersession.
+- The system Git adapter and three-way merge preserve concurrent review histories.
+- The editor maps selections and edits to Markdown bytes and keeps the review display in sync.

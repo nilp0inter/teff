@@ -1,129 +1,66 @@
 # Teff user guide
 
-## What Teff is
+## Try the browser demo
 
-Teff is an offline, local-first review tool for Markdown documents. It adds
-comments, suggestion versions, decisions, resolution state, and integrity
-metadata to an ordinary Markdown file. All review data lives in that Markdown
-file as Teff footnote markers and footnote definitions. Teff needs no server,
-account, or network service.
+The demo uses sample files and simulates Git operations.
+A page reload resets the sample documents.
 
-The raw Markdown bytes are authoritative. Teff derives three views from them:
+1. Open [Teff in your browser](https://nilp0inter.github.io/teff/).
+2. In `architecture.md`, find **Sync Protocol**.
+3. In the margin, click **Accept** on the suggestion to replace “primary branch” with “`main` branch”.
 
-- **Body B** is the ordinary Markdown content after all Teff markers and whole
-  Teff footnotes are removed. Ordinary Markdown and ordinary footnotes stay in
-  body B. Teff does not normalize rendered Markdown.
-- **Public view** is the Markdown with the hidden Teff metadata blocks removed,
-  while the inline Teff markers and their human-readable footnote summaries
-  remain. It is what a reader can see without machine metadata.
-- **Raw document** is the exact file on disk. It contains body B, inline Teff
-  markers, and the Teff footnote definitions at the document end.
+The new wording replaces the original text. The discussion stays in **Comment history**.
 
-Each independent discussion has one footnote, one unsigned SHA-1 Merkle root,
-and its own history. Git provides commit history and commit signatures; Teff
-embeds no signatures. A Git commit signature binds the committed snapshot, not
-the individual review actions or their claimed actors.
+### Run the demo locally
 
-## Requirements, build, and run
+With Git, Node.js, and pnpm, run these commands in a terminal:
 
-Teff builds from this repository. There is no separate package installation
-step in the repository.
+```sh
+git clone https://github.com/nilp0inter/teff.git
+cd teff/crates/teff-desktop/ui
+pnpm install --frozen-lockfile
+pnpm dev
+```
 
-### Nix devshell
+Open [the local demo](http://127.0.0.1:1420/) in your browser.
 
-The flake devshell provides Rust, Cargo, Node.js, pnpm, Git, pkg-config, and
-the Linux system libraries needed for the desktop app.
+## Run the desktop app
+
+The desktop app works with your own files. On Linux, the Nix development
+shell supplies the build tools and system libraries.
+
+If you run the demo locally, stop it with `Ctrl+C` to free port `1420`.
+
+From the [repository root](https://github.com/nilp0inter/teff), run:
 
 ```sh
 nix develop
-```
-
-The checked-in `flake.nix` is generated from `flake-file.nix`. Do not edit
-`flake.nix` by hand. Regenerate it after changing the devshell definition with:
-
-```sh
-nix run .#write-flake
-```
-
-### Build the workspace, CLI, and MCP server
-
-From the repository root inside the devshell:
-
-```sh
-cargo build --workspace
-```
-
-The read-only check binary is `teff` (from the `teff-cli` crate). Run it through
-Cargo or directly from the build output:
-
-```sh
-cargo run -p teff-cli -- check [--strict] path/to/file.md
-target/debug/teff check [--strict] path/to/file.md
-```
-
-The MCP server is `teff-mcp` (from the `teff-mcp` crate):
-
-```sh
-cargo run -p teff-mcp
-```
-
-It speaks the Model Context Protocol over standard input and standard output. It
-opens no network port.
-
-### Run and build the desktop app
-
-Install frontend dependencies once from `crates/teff-desktop/ui`:
-
-```sh
 cd crates/teff-desktop/ui
 pnpm install --frozen-lockfile
 cd ..
-```
-
-From the Tauri crate root `crates/teff-desktop`, run the app in development:
-
-```sh
 ui/node_modules/.bin/tauri dev
 ```
 
-Build the desktop bundle from the same directory:
-
-```sh
-ui/node_modules/.bin/tauri build
-```
-
-Tauri runs `pnpm dev` and `pnpm build` in `ui/` through `beforeDevCommand` and
-`beforeBuildCommand` in `tauri.conf.json`. The desktop shell is Tauri with a
-bundled ProseMirror and TypeScript editor.
+For installer builds, see [Building and releasing](releasing.md).
+For the CLI and MCP server, see [Build and run](development.md#build-and-run).
 
 ## Open and edit a Markdown document
 
-In the desktop app:
+1. In **Files**, click **Open folder...** or the current folder name.
+2. Choose your project folder.
+3. Click a Markdown file in the sidebar.
 
-1. Enter the document path in the path field at the top and click **Open**, or
-   press Enter. **Reload** re-reads the same path and observes external edits.
-2. Enter an **Actor** label in the header. The actor is a caller-supplied
-   attribution label, not an authenticated identity. It defaults to `local-user`
-   when no saved value exists, and the desktop app stores the last value in
-   browser local storage. Review actions that require an actor refuse an empty or
-   whitespace-only label.
-3. Select text in the editor. The **Review** sidebar shows the selection's byte
-   range and preview under **Selection**.
+To open one file by path, use **Settings → Open file**.
+Under **Review Identity**, you can change the name on your comments and suggestions.
+This name does not authenticate you.
 
-Opening or reloading a document never writes the file. The header shows:
+**Editing** changes the document directly. **Suggesting** records proposed
+changes for review. **Viewing** lets you read without edits.
 
-- **valid** or **invalid** for Teff integrity;
-- **rev** followed by the document view's revision number;
-- **token** followed by the shortened content token (the lowercase SHA-1 of the
-  exact raw file bytes);
-- **desync** when a stored selection target no longer matches its expected
-  fragment digest;
-- **read-only** when ambiguous Teff boundaries make the document uneditable.
-
-The **Review** panel also shows document health badges, diagnostics, quarantine
-information, and independent acceptance conflicts. When a document path is first
-opened inside a Git repository, the **Git** panel fills in the repository root
-and the document's repository-relative path automatically.
+Teff stores the review in the Markdown file. The raw document includes
+the text, markers, and discussion footnotes. The editor shows the text
+without the Teff markers or footnotes. The [format reference](format.md)
+calls this text **body B**. Ordinary Markdown footnotes stay in body B.
 
 ### Rendered mode, Source mode, and Public view
 

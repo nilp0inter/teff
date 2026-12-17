@@ -5,16 +5,14 @@ comments, suggestion versions, decisions, and integrity metadata in Markdown
 footnotes. The raw Markdown file remains authoritative. Git provides commit
 history and commit signatures; Teff embeds no signatures.
 
-This directory contains the user documentation and the reference material for
-the implementation. Start with the user guides if you want to review a document
-or work with a repository. Use the reference documents when you need exact
-semantics, formats, or interfaces.
+[Try the browser demo](https://nilp0inter.github.io/teff/) ·
+[Run the desktop app](user-guide.md#run-the-desktop-app) ·
+[Project overview](../README.md)
 
 ## User documentation
 
-- [User guide](user-guide.md): what Teff is; building and running the CLI, MCP
-  server, and desktop app; opening and editing documents; rendered, source, and
-  public views; comments, replies, resolution, and reopening; suggestions,
+- [User guide](user-guide.md): browser demo, desktop setup, document editing,
+  rendered, source, and public views; comments, replies, resolution, and reopening; suggestions,
   decisions, supersession, reattachment, and desync; selection markers and
   footnotes; CI checks; and known limits.
 - [Git workflow](git-workflow.md): main-only commit, fetch/merge, semantic merge,
@@ -30,8 +28,8 @@ semantics, formats, or interfaces.
 
 ## Reference documentation
 
-- [Architecture](architecture.md): workspace crates, boundaries, and how the
-  CLI, MCP server, and desktop app share the `teff-service` boundary.
+- [Architecture](architecture.md): workspace crates, the shared `teff-service`
+  boundary, and [design decisions D1–D13b](architecture.md#approved-decision-boundaries).
 - [Data model](data-model.md): review domain types, histories, decisions,
   proposals, conflicts, supersession, and CI status aggregation.
 - [Format](format.md): lossless Markdown footnote and XML encoding, body B,
@@ -59,9 +57,6 @@ semantics, formats, or interfaces.
 
 - [Dependencies](DEPENDENCIES.md): pinned Rust crates, frontend packages, Linux
   system libraries, fuzzing posture, and adoption evidence.
-- [Root README](../README.md): project overview, architecture summary, format
-  example, approved decisions D1–D13b, recovery summary, and verification
-  status.
 - [Teff review model](../model/teff-review-model.md): approved semantics D1–D13b
   and unsettled policy questions.
 - [Functional scenario catalog](../model/FUNCTIONAL_SCENARIOS.md): black-box

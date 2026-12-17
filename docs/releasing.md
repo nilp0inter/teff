@@ -24,6 +24,16 @@ Pull requests and pushes to `main` run three job groups:
 The bundle job uploads temporary workflow artifacts for 7 days. It does not
 sign or publish them.
 
+## Browser demo
+
+For `main` in `nilp0inter/teff`, CI publishes the [browser demo](https://nilp0inter.github.io/teff/)
+to GitHub Pages after the frontend checks pass. Pull requests do not deploy.
+The repository uses **Settings → Pages → Source → GitHub Actions**.
+
+The frontend job runs `pnpm build --base=./` so assets load under `/teff/`.
+Only `crates/teff-desktop/ui/dist` goes to Pages. Desktop builds use the
+default Vite base path.
+
 ## Release artifacts
 
 A release tag builds and publishes:

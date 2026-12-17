@@ -175,7 +175,6 @@ required check.
 
 ### Model files
 
-The Lean 4 files under `model/` are part of the specification. The repository
-README records their observed verification result; the devshell package list
-does not include a Lean toolchain, so run them with your own Lean 4
-installation if you change the model.
+The Lean 4 files under `model/` are part of the specification. The devshell
+does not include Lean. If you change the model, run the files with Lean 4.
+See the [historical verification results](verification.md#historical-verification-results).

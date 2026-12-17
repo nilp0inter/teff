@@ -198,6 +198,13 @@
 </script>
 
 <div class="shell">
+  {#if store.isDemoMode}
+    <div class="demo-banner">
+      <strong>Teff demo</strong>
+      <span>Git is simulated. Reload to reset the sample files.</span>
+      <a href="https://github.com/nilp0inter/teff" target="_blank" rel="noopener noreferrer">Get Teff</a>
+    </div>
+  {/if}
   <TopBar {store} />
 
   <main class="workspace-body">
@@ -269,6 +276,24 @@
     flex-direction: column;
     overflow: hidden;
     background: var(--bg-canvas);
+  }
+
+  .demo-banner {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
+    gap: 4px 12px;
+    padding: 6px 12px;
+    background: var(--accent-soft);
+    color: var(--text-primary);
+    font-size: 13px;
+    text-align: center;
+  }
+
+  .demo-banner a {
+    color: var(--accent);
+    text-decoration: underline;
   }
 
   .workspace-body {
