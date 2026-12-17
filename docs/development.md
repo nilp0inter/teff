@@ -15,11 +15,13 @@ The repository `.envrc` contains `use flake`, so direnv users enter the same
 shell automatically.
 
 The devshell provides `cargo`, `rustc`, `rust-analyzer`, `rustfmt`, `clippy`,
-`lldb`, `gdb`, `git`, `nodejs`, `pnpm`, `just`, and `pkg-config`. On Linux it
-also provides `dbus`, `gtk3`, `webkitgtk_4_1`, `libsoup_3`, `librsvg`, and `xz`
-for the Tauri desktop build. It exports `RUST_SRC_PATH` from the Nix Rust
-library sources. Locked tool versions and dependency pins are recorded in
-[docs/DEPENDENCIES.md](DEPENDENCIES.md).
+`lldb`, `gdb`, `git`, `nodejs`, `pnpm`, `typescript-language-server`,
+`svelte-language-server`, `vscode-js-debug`, `nil`, `lean`, `just`, and
+`pkg-config`. On Linux it also provides `dbus`, `gtk3`, `webkitgtk_4_1`,
+`libsoup_3`, `librsvg`, and `xz` for the Tauri desktop build. It exports
+`RUST_SRC_PATH` from the Nix Rust library sources and `JS_DEBUG_DAP_SERVER` for
+the JavaScript debugger. Locked tool versions and dependency pins are recorded
+in [docs/DEPENDENCIES.md](DEPENDENCIES.md).
 
 `flake.nix` is generated as `DO-NOT-EDIT` by `flake-file` from `flake-file.nix`.
 Never edit it by hand. After changing the devshell or inputs, regenerate it
@@ -176,5 +178,10 @@ required check.
 ### Model files
 
 The Lean 4 files under `model/` are part of the specification. The devshell
-does not include Lean. If you change the model, run the files with Lean 4.
+includes Lean 4. Check every proof file with:
+
+```sh
+for file in model/*.lean; do lean "$file"; done
+```
+
 See the [historical verification results](verification.md#historical-verification-results).

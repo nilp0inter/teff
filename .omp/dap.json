@@ -1,0 +1,10 @@
+{
+  "adapters": {
+    "js-debug-adapter": {
+      "command": "direnv",
+      "args": ["exec", ".", "bash", "-lc", "exec node \"$JS_DEBUG_DAP_SERVER\" \"${port}\""],
+      "connectMode": "tcp",
+      "rootMarkers": [".git"]
+    }
+  }
+}

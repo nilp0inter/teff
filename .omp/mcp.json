@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "teff-mcp": {
+      "command": "direnv",
+      "args": ["exec", ".", "cargo", "run", "--quiet", "--locked", "-p", "teff-mcp"],
+      "cwd": ".",
+      "timeout": 120000
+    }
+  }
+}

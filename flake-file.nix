@@ -28,6 +28,11 @@
             pnpm
             just
             pkg-config
+            typescript-language-server
+            svelte-language-server
+            vscode-js-debug
+            nil
+            lean
           ]) ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.dbus
             pkgs.gtk3
@@ -38,6 +43,7 @@
           ];
           shellHook = ''
             export RUST_SRC_PATH="${pkgs.rustPlatform.rustLibSrc}";
+            export JS_DEBUG_DAP_SERVER="${pkgs.vscode-js-debug}/lib/node_modules/js-debug/dist/src/dapDebugServer.js";
             ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.xz pkgs.stdenv.cc.cc.lib ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}";
             ''}

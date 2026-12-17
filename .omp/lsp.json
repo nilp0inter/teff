@@ -1,0 +1,25 @@
+{
+  "servers": {
+    "typescript-language-server": {
+      "command": "direnv",
+      "args": ["exec", ".", "typescript-language-server", "--stdio"],
+      "rootMarkers": [".git"]
+    },
+    "svelte": {
+      "command": "direnv",
+      "args": ["exec", ".", "svelteserver", "--stdio"],
+      "rootMarkers": [".git"]
+    },
+    "lean": {
+      "command": "direnv",
+      "args": ["exec", ".", "lean", "--server"],
+      "fileTypes": [".lean"],
+      "languageId": "lean",
+      "rootMarkers": [".git"]
+    },
+    "nil": {
+      "command": "direnv",
+      "args": ["exec", ".", "nil"]
+    }
+  }
+}
