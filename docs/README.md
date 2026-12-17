@@ -52,6 +52,8 @@ semantics, formats, or interfaces.
   aggregation, and order independence.
 - [Development](development.md): devshell, build and test commands, formatting,
   linting, frontend tooling, and fuzzing.
+- [Building and releasing](releasing.md): CI checks, Linux and macOS bundle
+  builds, release tags, and macOS signing secrets.
 
 ## Project and dependency notes
 

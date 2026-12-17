@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",
-    "@tauri-apps/plugin-dialog": "2.9.0",
+    "@tauri-apps/plugin-dialog": "2.8.4",
     "@lucide/svelte": "1.93.0",
     "markdown-it": "15.1.0",
     "prosemirror-commands": "1.7.2",
