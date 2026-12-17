@@ -213,8 +213,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist
-          find target/release/bundle -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec cp -v {} dist/ \;
-          test -n "$(ls -A dist)"
+          cp -v target/release/bundle/deb/Teff_*.deb \
+                target/release/bundle/rpm/Teff-*.rpm \
+                target/release/bundle/appimage/Teff_*.AppImage dist/
           ls -lh dist
 
       - name: Stage macOS installer
