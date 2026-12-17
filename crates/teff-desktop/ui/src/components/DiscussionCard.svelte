@@ -2,20 +2,33 @@
   import {
     AlertTriangle,
     Check,
-    CheckCheck,
     CornerDownLeft,
     Link2,
     MoreHorizontal,
+    Pencil,
     RotateCcw,
     Send,
-    ShieldAlert,
+    SmilePlus,
     Sparkles,
+    Trash,
+    UserCheck,
+    UserPlus,
     X,
   } from "@lucide/svelte";
-  import type { DiscussionView, EventView, ProposalView } from "../api/types";
+  import { tick } from "svelte";
+  import type { DiscussionView, ProposalView } from "../api/types";
   import { bodyFragmentFromAnchor, isProposalApplied } from "../editor/offsets";
-  import type { TeffStore } from "../state/appStore.svelte";
-  import { compactSnippet, formatSpan, shortHash, shortId } from "../ui/format";
+  import { canResolve, needsAttention, type TeffStore } from "../state/appStore.svelte";
+  import { compactSnippet } from "../ui/format";
+  import {
+    formatTimestamp,
+    messages,
+    sameActor,
+    type ConversationMessage,
+    type MessageActionKind,
+  } from "../ui/conversation";
+  import MentionInput from "./MentionInput.svelte";
+  import ReviewText from "./ReviewText.svelte";
 
   interface Props {
     store: TeffStore;
@@ -25,28 +38,66 @@
 
   let { store, discussion, selected }: Props = $props();
 
+  const quickReactions = ["👍", "❤️", "🎉", "👀"] as const;
+
   let menuOpen = $state(false);
-  let menuWrap = $state<HTMLDivElement | null>(null);
-  let showDetails = $state(false);
-  let showReviseForm = $state(false);
-  let replyText = $state("");
-  let reviseReplacement = $state("");
-  let reviseReason = $state("");
+  let messagePopover = $state<{ id: string; kind: "react" | "assign" } | null>(null);
+  let replyInput = $state<HTMLTextAreaElement | null>(null);
+  let editInput = $state<HTMLTextAreaElement | null>(null);
+  let confirmDeleteButton = $state<HTMLButtonElement | null>(null);
+  let editingId = $state<string | null>(null);
+  let assignee = $state("");
+  let editText = $state("");
+  let deletingId = $state<string | null>(null);
+  let messageBusyId = $state<string | null>(null);
   let submitting = $state(false);
+  let card: HTMLElement;
+
+  const replyText = $derived(store.replyDrafts[discussion.id] ?? "");
+  const readOnly = $derived(
+    store.interactionMode === "viewing" || store.view?.ambiguous === true ||
+      discussion.health === "bad" || discussion.opaque_quarantined,
+  );
+  const resolvable = $derived(
+    store.view !== null && canResolve(store.view.body, discussion),
+  );
+  const anchorExcerpt = $derived(
+    store.view !== null
+      ? bodyFragmentFromAnchor(store.view.body, discussion.anchor)
+      : null,
+  );
+  const conversationMessages = $derived(messages(discussion));
+  const proposalChoices = $derived(store.proposalChoices(discussion));
+  const focusedProposal = $derived(store.activeProposal(discussion));
+  const pendingProposals = $derived(
+    proposalChoices.filter((proposal) => proposal.verdict === "pending"),
+  );
+  const isResolved = $derived(discussion.thread_status === "resolved");
+  const hasSuggestions = $derived(discussion.proposals.length > 0);
+  const canEditSuggestion = $derived(
+    !readOnly && !isResolved && discussion.synced &&
+      discussion.health === "clean" && discussion.conflict === null &&
+      (pendingProposals.length > 0 || focusedProposal?.verdict === "opposed" ||
+        (proposalChoices.length === 0 && conversationMessages.length > 0)),
+  );
+  const actionsDisabled = $derived(store.busy || messageBusyId !== null);
 
   $effect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && messagePopover === null) return;
     const onPointerDown = (event: MouseEvent): void => {
       if (
-        menuWrap !== null &&
-        event.target instanceof Node &&
-        !menuWrap.contains(event.target)
+        event.target instanceof Element &&
+        event.target.closest("[data-card-menu]") !== null
       ) {
-        menuOpen = false;
+        return;
       }
+      menuOpen = false;
+      messagePopover = null;
     };
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") menuOpen = false;
+      if (event.key !== "Escape") return;
+      menuOpen = false;
+      messagePopover = null;
     };
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKey);
@@ -56,14 +107,8 @@
     };
   });
 
-  const anchorExcerpt = $derived(
-    store.view !== null
-      ? bodyFragmentFromAnchor(store.view.body, discussion.anchor)
-      : null,
-  );
-
   const primaryActor = $derived.by(() => {
-    const first = discussion.events.find((e) => e.actor !== null);
+    const first = discussion.events.find((event) => event.actor !== null);
     return first?.actor ?? "Reviewer";
   });
 
@@ -75,35 +120,6 @@
       .map((part) => part[0] ?? "")
       .join("")
       .toUpperCase() || "R",
-  );
-
-  const activeProposals = $derived(
-    discussion.proposals.filter(
-      (p) =>
-        !p.superseded &&
-        p.verdict !== "withdrawn" &&
-        p.version.occurrence === discussion.occurrence,
-    ),
-  );
-
-  const pendingProposals = $derived(
-    activeProposals.filter((p) => p.verdict === "pending"),
-  );
-
-  const acceptedProposals = $derived(
-    activeProposals.filter((p) => p.verdict === "accepted"),
-  );
-
-  const conversationEvents = $derived(
-    discussion.events.filter(
-      (event) => event.kind === "comment" || event.kind === "reply",
-    ),
-  );
-
-  const hasSuggestions = $derived(discussion.proposals.length > 0);
-  const isResolved = $derived(discussion.thread_status === "resolved");
-  const isUnresolvedAnchor = $derived(
-    store.unresolvedDiscussionIds.has(discussion.id),
   );
 
   function proposalLabel(proposal: ProposalView): string {
@@ -119,34 +135,69 @@
 
   function eventReasonForProposal(proposal: ProposalView): string | null {
     const match = discussion.events.find(
-      (e) => e.kind === "propose" && e.version?.id === proposal.version.id,
+      (event) => event.kind === "propose" && event.version?.id === proposal.version.id,
     );
     return match?.reason && match.reason.trim().length > 0 ? match.reason : null;
   }
 
   function eventActorForProposal(proposal: ProposalView): string {
     const match = discussion.events.find(
-      (e) => e.kind === "propose" && e.version?.id === proposal.version.id,
+      (event) => event.kind === "propose" && event.version?.id === proposal.version.id,
     );
     return match?.actor ?? primaryActor;
   }
 
-  function summarizeSystemEvent(event: EventView): string {
-    const actor = event.actor ?? "unknown";
-    switch (event.kind) {
-      case "propose":
-        return `${actor} suggested "${compactSnippet(event.version?.effect ?? "(delete)", 48)}"`;
-      case "decide":
-        return `${actor} recorded ${event.decision ?? "decision"}`;
-      case "resolve":
-        return `${actor} resolved this thread`;
-      case "reattach":
-        return `${actor} reattached target${event.reason ? `: ${event.reason}` : ""}`;
-      case "recover":
-        return `${actor} recovered metadata${event.reason ? `: ${event.reason}` : ""}`;
-      default:
-        return `${event.kind} by ${actor}`;
+  function isoTime(ms: number | null): string {
+    if (ms === null) return "";
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+  }
+
+  async function selectCard(): Promise<void> {
+    store.selectDiscussion(discussion.id);
+    if (!readOnly) {
+      await tick();
+      replyInput?.focus({ preventScroll: true });
+    } else {
+      card.focus({ preventScroll: true });
     }
+  }
+
+  function handleCardKey(event: KeyboardEvent): void {
+    if (event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return;
+    if (event.target !== card) return;
+    switch (event.key.toLowerCase()) {
+      case "r":
+      case "enter":
+        void selectCard();
+        break;
+      case "e":
+        if (resolvable && !readOnly && !store.busy) {
+          void store.resolveDiscussion(discussion.id);
+        }
+        break;
+      case "u":
+      case "escape":
+        store.selectDiscussion(null);
+        store.getEditor()?.focus();
+        break;
+      case "j":
+      case "k": {
+        const cards = Array.from(
+          card.closest(".cards-stack")!.querySelectorAll<HTMLElement>(".card"),
+        );
+        const next = cards[cards.indexOf(card) + (event.key.toLowerCase() === "j" ? 1 : -1)];
+        const id = next?.dataset["cardDiscussionId"];
+        if (next && id) {
+          store.selectDiscussion(id);
+          next.focus({ preventScroll: true });
+        }
+        break;
+      }
+      default:
+        return;
+    }
+    event.preventDefault();
   }
 
   async function sendReply(): Promise<void> {
@@ -155,43 +206,150 @@
     submitting = true;
     try {
       const ok = await store.replyToDiscussion(discussion.id, text);
-      if (ok) replyText = "";
+      if (ok) card?.focus({ preventScroll: true });
     } finally {
       submitting = false;
     }
   }
 
-  async function submitRevision(): Promise<void> {
-    if (submitting) return;
-    submitting = true;
+  async function runMessageAction(
+    messageId: string,
+    kind: MessageActionKind,
+    value: string,
+  ): Promise<boolean> {
+    if (messageBusyId !== null || store.busy) return false;
+    messageBusyId = messageId;
     try {
-      const ok = await store.addProposalRevision(
-        discussion.id,
-        reviseReplacement,
-        reviseReason,
-      );
-      if (ok) {
-        showReviseForm = false;
-        reviseReplacement = "";
-        reviseReason = "";
-      }
+      return await store.messageAction(discussion.id, messageId, kind, value);
     } finally {
-      submitting = false;
+      messageBusyId = null;
     }
+  }
+
+  async function toggleReaction(
+    message: ConversationMessage,
+    name: string,
+  ): Promise<void> {
+    await runMessageAction(message.id, "react", name);
+  }
+
+  async function addReaction(
+    message: ConversationMessage,
+    name: string,
+  ): Promise<void> {
+    const ok = await runMessageAction(message.id, "react", name);
+    if (ok) {
+      messagePopover = null;
+      await tick();
+      card?.focus({ preventScroll: true });
+    }
+  }
+
+  async function assignMessage(
+    message: ConversationMessage,
+    person: string,
+  ): Promise<void> {
+    const ok = await runMessageAction(message.id, "assign", person);
+    if (ok) {
+      messagePopover = null;
+      await tick();
+      card?.focus({ preventScroll: true });
+    }
+  }
+
+  function toggleMessagePopover(messageId: string, kind: "react" | "assign"): void {
+    menuOpen = false;
+    if (
+      messagePopover !== null && messagePopover.id === messageId &&
+      messagePopover.kind === kind
+    ) {
+      messagePopover = null;
+      return;
+    }
+    assignee = "";
+    messagePopover = { id: messageId, kind };
+  }
+
+  async function startEdit(message: ConversationMessage): Promise<void> {
+    messagePopover = null;
+    deletingId = null;
+    editingId = message.id;
+    editText = message.text;
+    await tick();
+    editInput?.focus({ preventScroll: true });
+  }
+
+  function cancelEdit(): void {
+    editingId = null;
+    editText = "";
+    void tick().then(() => card?.focus({ preventScroll: true }));
+  }
+
+  async function saveEdit(message: ConversationMessage): Promise<void> {
+    const text = editText.trim();
+    if (text.length === 0 || text === message.text.trim() || messageBusyId !== null) {
+      return;
+    }
+    const ok = await runMessageAction(message.id, "edit", text);
+    if (ok) {
+      editingId = null;
+      editText = "";
+      await tick();
+      card?.focus({ preventScroll: true });
+    }
+  }
+
+  async function askDelete(message: ConversationMessage): Promise<void> {
+    messagePopover = null;
+    editingId = null;
+    deletingId = message.id;
+    await tick();
+    confirmDeleteButton?.focus();
+  }
+
+  function cancelDelete(): void {
+    deletingId = null;
+    void tick().then(() => card?.focus({ preventScroll: true }));
+  }
+
+  async function confirmDelete(message: ConversationMessage): Promise<void> {
+    if (deletingId !== message.id) return;
+    const ok = await runMessageAction(message.id, "delete", "");
+    if (ok) {
+      deletingId = null;
+      await tick();
+      card?.focus({ preventScroll: true });
+    }
+  }
+
+  function startReattach(): void {
+    store.reattachingDiscussionId = discussion.id;
+  }
+
+  function startSuggestionEdit(): void {
+    menuOpen = false;
+    store.selectDiscussion(discussion.id);
+    const target = focusedProposal?.verdict === "pending"
+      ? focusedProposal
+      : pendingProposals[0] ?? undefined;
+    void store.editSuggestion(discussion, target);
   }
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <article
+  bind:this={card}
+  tabindex="-1"
   class="card"
   class:is-selected={selected}
   class:is-resolved={isResolved}
   class:is-desync={!discussion.synced}
-  class:is-bad={discussion.health === "bad" || discussion.opaque_quarantined}
   data-card-discussion-id={discussion.id}
-  onclick={() => {
-    if (!selected) store.selectDiscussion(discussion.id, true);
+  onkeydown={handleCardKey}
+  onclick={(event) => {
+    if (event.target instanceof Element &&
+        event.target.closest("button, form, input, textarea, select, a, [data-card-menu]")) return;
+    void selectCard();
   }}
 >
   <header class="card-header">
@@ -209,8 +367,8 @@
             Resolved
           {:else if pendingProposals.length > 0}
             Suggestion
-          {:else if acceptedProposals.length > 0}
-            Accepted
+          {:else if proposalChoices.length}
+            Suggestion
           {:else if discussion.thread_status === "reopened"}
             Reopened
           {:else}
@@ -220,9 +378,19 @@
       </div>
     </div>
 
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="header-actions" onclick={(event) => event.stopPropagation()}>
-      {#if !isResolved && pendingProposals.length === 0 && acceptedProposals.length === 0}
+    <div class="header-actions">
+      {#if isResolved && !readOnly}
+        <button
+          type="button"
+          class="icon-btn card-icon"
+          title="Reopen discussion"
+          aria-label="Reopen discussion"
+          disabled={store.busy}
+          onclick={() => void store.replyToDiscussion(discussion.id, "")}
+        >
+          <RotateCcw size={15} />
+        </button>
+      {:else if resolvable && !readOnly}
         <button
           type="button"
           class="icon-btn card-icon"
@@ -235,97 +403,31 @@
         </button>
       {/if}
 
-      <div class="menu-wrap" bind:this={menuWrap}>
+      {#if canEditSuggestion}
+      <div class="menu-wrap" data-card-menu>
         <button
           type="button"
           class="icon-btn card-icon"
           title="More actions"
           aria-label="More discussion actions"
-          onclick={() => (menuOpen = !menuOpen)}
+          onclick={() => {
+            messagePopover = null;
+            menuOpen = !menuOpen;
+          }}
         >
           <MoreHorizontal size={15} />
         </button>
 
         {#if menuOpen}
           <div class="dropdown-menu" role="menu">
-            {#if !isResolved}
-              <button
-                type="button"
-                class="menu-item"
-                onclick={() => {
-                  menuOpen = false;
-                  void store.resolveDiscussion(discussion.id);
-                }}
-              >
-                <Check size={13} />
-                <span>Resolve thread</span>
-              </button>
-            {/if}
-            {#if discussion.synced && discussion.health === "clean"}
-              <button
-                type="button"
-                class="menu-item"
-                onclick={() => {
-                  menuOpen = false;
-                  reviseReplacement = anchorExcerpt ?? "";
-                  showReviseForm = true;
-                }}
-              >
-                <Sparkles size={13} />
-                <span>Suggest edit revision</span>
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="menu-item"
-              onclick={() => {
-                menuOpen = false;
-                store.reattachingDiscussionId = discussion.id;
-              }}
-            >
-              <Link2 size={13} />
-              <span>Reattach to new text</span>
-            </button>
-            {#if pendingProposals.length > 0}
-              <button
-                type="button"
-                class="menu-item"
-                onclick={() => {
-                  menuOpen = false;
-                  const target = pendingProposals[0]!;
-                  void store.decideProposal(discussion, target.version.id, "accept");
-                }}
-              >
-                <CheckCheck size={13} />
-                <span>Approve without applying</span>
-              </button>
-              <button
-                type="button"
-                class="menu-item"
-                onclick={() => {
-                  menuOpen = false;
-                  const target = pendingProposals[0]!;
-                  void store.decideProposal(discussion, target.version.id, "withdraw");
-                }}
-              >
-                <RotateCcw size={13} />
-                <span>Withdraw suggestion</span>
-              </button>
-            {/if}
-            <div class="menu-sep"></div>
-            <button
-              type="button"
-              class="menu-item"
-              onclick={() => {
-                menuOpen = false;
-                showDetails = !showDetails;
-              }}
-            >
-              <span>{showDetails ? "Hide technical details" : "Inspect technical details"}</span>
+            <button type="button" class="menu-item" role="menuitem" onclick={startSuggestionEdit}>
+              <Sparkles size={13} />
+              <span>{pendingProposals.length > 0 ? "Edit suggestion" : "Suggest edit"}</span>
             </button>
           </div>
         {/if}
       </div>
+      {/if}
     </div>
   </header>
 
@@ -336,10 +438,10 @@
       title="Jump to anchored text"
       onclick={(event) => {
         event.stopPropagation();
-        store.selectDiscussion(discussion.id, true);
+        void selectCard();
       }}
     >
-      {compactSnippet(anchorExcerpt, 110)}
+      <ReviewText inline text={compactSnippet(anchorExcerpt, 110)} />
     </button>
   {/if}
 
@@ -347,246 +449,485 @@
     <div class="inline-callout callout-warn">
       <div class="callout-head">
         <AlertTriangle size={13} />
-        <span>Target text changed externally</span>
+        <span>The original text changed</span>
       </div>
-      <p>Reattach this thread to the updated text before applying suggestions.</p>
-      <button
-        type="button"
-        class="btn btn-sm"
-        onclick={(event) => {
-          event.stopPropagation();
-          store.reattachingDiscussionId = discussion.id;
-        }}
-      >
-        <Link2 size={12} />
-        <span>Reattach target</span>
-      </button>
-    </div>
-  {/if}
-
-  {#if discussion.health === "bad" || discussion.opaque_quarantined}
-    <div class="inline-callout callout-danger">
-      <div class="callout-head">
-        <ShieldAlert size={13} />
-        <span>Corrupt or quarantined metadata</span>
-      </div>
-      <p>Original bytes are preserved safely. Run explicit recovery to repair.</p>
-      <button
-        type="button"
-        class="btn btn-danger btn-sm"
-        onclick={(event) => {
-          event.stopPropagation();
-          void store.openRecoveryModal();
-        }}
-      >
-        Open recovery
-      </button>
-    </div>
-  {/if}
-
-  {#if isUnresolvedAnchor && store.surfaceMode === "rendered"}
-    <div class="inline-callout callout-warn">
-      <div class="callout-head">
-        <AlertTriangle size={13} />
-        <span>Anchor targets raw Markdown syntax</span>
-      </div>
-      <button
-        type="button"
-        class="btn btn-sm"
-        onclick={(event) => {
-          event.stopPropagation();
-          store.setSurfaceMode("source");
-        }}
-      >
-        View in Source mode
-      </button>
-    </div>
-  {/if}
-
-  {#if discussion.conflict !== null}
-    <div class="inline-callout callout-danger">
-      <div class="callout-head">
-        <AlertTriangle size={13} />
-        <span>Conflicting offline acceptances</span>
-      </div>
-      <p>Two reviewers accepted incompatible edits for this same span:</p>
-      {#each discussion.conflict.effects as effect}
-        <div class="conflict-effect">
-          <code>{effect.effect === "" ? "(delete)" : effect.effect}</code>
-          <span class="muted">by {effect.contributors.join(", ") || "unknown"}</span>
-        </div>
-      {/each}
-    </div>
-  {/if}
-
-  {#if activeProposals.length > 0}
-    <div class="proposals-stack">
-      {#each activeProposals as proposal (proposal.version.id)}
-        {@const reason = eventReasonForProposal(proposal)}
-        {@const applied =
-          store.view !== null &&
-          isProposalApplied(store.view.body, discussion, proposal)}
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div
-          class="proposal-box verdict-{proposal.verdict}"
-          onclick={(event) => event.stopPropagation()}
+      <p>Choose the passage this conversation refers to. Old suggestions cannot change the new text.</p>
+      {#if store.reattachingDiscussionId === discussion.id}
+        <p class="callout-next">
+          Select the updated text and click Move here.
+        </p>
+      {:else}
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={readOnly}
+          onclick={(event) => {
+            event.stopPropagation();
+            startReattach();
+          }}
         >
-          <div class="proposal-top">
-            <span class="proposal-verb">{applied ? "Applied" : proposalLabel(proposal)}</span>
-            <span class="proposal-by">by {eventActorForProposal(proposal)}</span>
-            {#if applied}
-              <span class="verdict-pill verdict-accepted">applied</span>
-            {:else if proposal.verdict !== "pending"}
-              <span class="verdict-pill verdict-{proposal.verdict}">
-                {proposal.verdict}
+          <Link2 size={12} />
+          <span>Choose text</span>
+        </button>
+      {/if}
+    </div>
+  {/if}
+
+  {#if discussion.conflict !== null || focusedProposal?.verdict === "opposed"}
+    <div class="inline-callout callout-danger">
+      <div class="callout-head">
+        <AlertTriangle size={13} />
+        <span>Conflicting edits need a decision</span>
+      </div>
+      <p>
+        {#if discussion.conflict}
+          Reviewers chose different changes. Compare them here and agree on the wording in a reply.
+        {:else}
+          One reviewer accepted this change and another rejected it. Discuss the wording in a reply.
+        {/if}
+      </p>
+      <div class="proposal-actions">
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={readOnly || !discussion.synced ||
+            discussion.health !== "clean" || store.busy}
+          onclick={(event) => {
+            event.stopPropagation();
+            void store.suggestOnAnchor(discussion);
+          }}
+        >
+          <Sparkles size={12} />
+          <span>Suggest new wording</span>
+        </button>
+        {#if resolvable && !readOnly}
+          <button type="button" class="btn btn-sm" disabled={store.busy}
+            onclick={(event) => {
+              event.stopPropagation();
+              void store.resolveDiscussion(discussion.id);
+            }}>
+            Resolve conversation
+          </button>
+        {/if}
+      </div>
+      {#if discussion.conflict}
+      <div class="conflict-options">
+        {#each discussion.conflict.effects as effect}
+          {@const matching = proposalChoices.find(
+            (proposal) => proposal.version.effect === effect.effect,
+          )}
+          {#if matching !== undefined}
+            <button
+              type="button"
+              class="conflict-option"
+              onclick={(event) => {
+                event.stopPropagation();
+                store.selectProposal(discussion.id, matching.version.id);
+              }}
+            >
+              <span class="conflict-effect-text">
+                <ReviewText inline text={effect.effect === "" ? "(delete text)" : compactSnippet(effect.effect, 80)} />
+              </span>
+              <span class="muted">
+                chosen by {effect.contributors.join(", ")}
+              </span>
+            </button>
+          {:else}
+            <div class="conflict-option">
+              <span class="conflict-effect-text">
+                <ReviewText inline text={effect.effect === "" ? "(delete text)" : compactSnippet(effect.effect, 80)} />
+              </span>
+              <span class="muted">
+                chosen by {effect.contributors.join(", ")}
+              </span>
+            </div>
+          {/if}
+        {/each}
+      </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if focusedProposal !== null}
+    {@const proposal = focusedProposal}
+    {@const reason = eventReasonForProposal(proposal)}
+    {@const applied =
+      store.view !== null &&
+      isProposalApplied(store.view.body, discussion, proposal)}
+    <div class="proposals-stack">
+      {#if proposalChoices.length > 1}
+        <div class="proposal-tabs" role="tablist" aria-label="Suggestions">
+          {#each proposalChoices as choice, index (choice.version.id)}
+            <button
+              type="button"
+              role="tab"
+              class="proposal-tab"
+              class:is-active={choice.version.id === proposal.version.id}
+              aria-selected={choice.version.id === proposal.version.id}
+              onclick={() => store.selectProposal(discussion.id, choice.version.id)}
+            >
+              Suggestion {index + 1}
+            </button>
+          {/each}
+        </div>
+      {/if}
+
+      <div class="proposal-box verdict-{proposal.verdict}">
+        <div class="proposal-top">
+          <span class="proposal-verb">{applied ? "Applied" : proposalLabel(proposal)}</span>
+          <span class="proposal-by">by {eventActorForProposal(proposal)}</span>
+          {#if applied}
+            <span class="verdict-pill verdict-accepted">applied</span>
+          {:else if proposal.verdict === "rejected"}
+            <span class="verdict-pill verdict-rejected">Rejected</span>
+          {/if}
+        </div>
+
+        <div class="diff-preview">
+          {#if !applied && anchorExcerpt && anchorExcerpt.length > 0}
+            <span class="diff-del"><ReviewText inline text={anchorExcerpt} /></span>
+          {/if}
+          {#if proposal.version.effect.length > 0}
+            <span class="diff-ins"><ReviewText inline text={proposal.version.effect} /></span>
+          {:else}
+            <span class="diff-empty">{applied ? "(text deleted)" : "(delete text)"}</span>
+          {/if}
+        </div>
+
+        {#if reason}
+          <div class="proposal-reason">
+            <ReviewText text={reason} />
+          </div>
+        {/if}
+
+        {#if proposal.accept_contributors.length > 0}
+          <p class="accepted-by">
+            Approved by {proposal.accept_contributors.join(", ")}
+          </p>
+        {/if}
+
+        {#if !isResolved && !readOnly && (proposal.verdict === "pending" ||
+            (proposal.verdict === "accepted" && !applied && !needsAttention(discussion)))}
+          <div class="proposal-actions">
+            <button
+              type="button"
+              class="btn btn-success btn-sm"
+              disabled={store.busy || needsAttention(discussion)}
+              title="Accept and apply this change to the document"
+              onclick={() =>
+                void store.decideProposal(discussion, proposal.version.id, "accept")}
+            >
+              <Check size={13} />
+              <span>{proposal.verdict === "accepted" ? "Apply" : "Accept"}</span>
+            </button>
+            {#if proposal.verdict === "pending"}
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={store.busy}
+              title="Reject this suggestion"
+              onclick={() =>
+                void store.decideProposal(discussion, proposal.version.id, "reject")}
+            >
+              <X size={13} />
+              <span>Reject</span>
+            </button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  {#if conversationMessages.length > 0}
+    <div class="thread-messages">
+      {#each conversationMessages as message, idx (message.id)}
+        {@const mine = message.actor === store.effectiveActor}
+        {@const busy = messageBusyId === message.id}
+        <div class="message" class:is-reply={idx > 0 || message.kind === "reply"}>
+          {#if idx > 0 || message.kind === "reply"}
+            <div class="message-author">{message.actor}</div>
+          {/if}
+
+          {#if editingId === message.id}
+            <form
+              class="edit-form"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void saveEdit(message);
+              }}
+            >
+              <MentionInput
+                bind:input={editInput}
+                bind:value={editText}
+                people={store.people}
+                label="Edit message"
+                placeholder="Edit message... (Ctrl+Enter to save)"
+                rows={Math.min(5, Math.max(2, editText.split("\n").length))}
+                disabled={busy || store.busy}
+                onsubmit={() => void saveEdit(message)}
+                oncancel={cancelEdit}
+              />
+              <div class="edit-actions">
+                <button
+                  type="submit"
+                  class="btn btn-primary btn-sm"
+                  disabled={actionsDisabled || editText.trim().length === 0}
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  disabled={busy}
+                  onclick={cancelEdit}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          {:else}
+            <div class="message-body">
+              <ReviewText text={message.text} />
+            </div>
+          {/if}
+
+          <div class="message-meta">
+            {#if message.createdAt !== null}
+              <time
+                class="message-time"
+                datetime={isoTime(message.createdAt)}
+                title={formatTimestamp(message.createdAt)}
+              >
+                {formatTimestamp(message.createdAt)}
+              </time>
+            {/if}
+            {#if message.edited}
+              <span class="message-edited">edited</span>
+            {/if}
+            {#if message.assignee !== null}
+              <span
+                class="assignee-badge"
+                class:is-me={sameActor(message.assignee, store.effectiveActor)}
+              >
+                <UserCheck size={11} />
+                <span>Assigned to {message.assignee}</span>
               </span>
             {/if}
           </div>
 
-          <div class="diff-preview">
-            {#if !applied && anchorExcerpt && anchorExcerpt.length > 0}
-              <span class="diff-del">{compactSnippet(anchorExcerpt, 120)}</span>
-            {/if}
-            {#if proposal.version.effect.length > 0}
-              <span class="diff-ins">{compactSnippet(proposal.version.effect, 140)}</span>
+          {#if message.reactions.length > 0}
+            <div class="reactions" aria-label="Reactions">
+              {#each message.reactions as reaction (reaction.name)}
+                {@const reacted = reaction.actors.some((actor) =>
+                  sameActor(actor, store.effectiveActor),
+                )}
+                {#if readOnly}
+                  <span
+                    class="reaction-pill"
+                    class:is-mine={reacted}
+                    title={reaction.actors.join(", ")}
+                  >
+                    <span>{reaction.name}</span>
+                    <span class="reaction-count">{reaction.count}</span>
+                  </span>
+                {:else}
+                  <button
+                    type="button"
+                    class="reaction-pill"
+                    class:is-mine={reacted}
+                    aria-pressed={reacted}
+                    title={reacted ? "Remove your reaction" : `React with ${reaction.name}`}
+                    disabled={actionsDisabled}
+                    onclick={() => void toggleReaction(message, reaction.name)}
+                  >
+                    <span>{reaction.name}</span>
+                    <span class="reaction-count">{reaction.count}</span>
+                  </button>
+                {/if}
+              {/each}
+            </div>
+          {/if}
+
+          {#if selected && !readOnly && editingId !== message.id}
+            {#if deletingId === message.id}
+              <div class="delete-confirm" role="group" aria-label="Confirm delete message">
+                <span>Delete this message?</span>
+                <button
+                  bind:this={confirmDeleteButton}
+                  type="button"
+                  class="btn btn-danger btn-sm"
+                  disabled={actionsDisabled}
+                  onclick={() => void confirmDelete(message)}
+                >
+                  <Trash size={12} />
+                  <span>Delete</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  disabled={busy}
+                  onclick={cancelDelete}
+                >
+                  Cancel
+                </button>
+              </div>
             {:else}
-              <span class="diff-empty">{applied ? "(text deleted)" : "(delete text)"}</span>
+              <div class="message-actions">
+                <div class="menu-wrap" data-card-menu>
+                  <button
+                    type="button"
+                    class="message-action-btn"
+                    title="React to this message"
+                    aria-label="Add reaction"
+                    aria-haspopup="menu"
+                    aria-expanded={messagePopover?.id === message.id &&
+                      messagePopover?.kind === "react"}
+                    disabled={actionsDisabled}
+                    onclick={() => toggleMessagePopover(message.id, "react")}
+                  >
+                    <SmilePlus size={12} />
+                    <span>React</span>
+                  </button>
+                  {#if messagePopover?.id === message.id && messagePopover?.kind === "react"}
+                    <div class="dropdown-menu message-menu" role="menu">
+                      {#each quickReactions as reaction (reaction)}
+                        {@const hasReaction =
+                          message.reactions.find((item) => item.name === reaction)
+                            ?.actors.some((actor) => sameActor(actor, store.effectiveActor)) ?? false}
+                        <button
+                          type="button"
+                          class="menu-item"
+                          role="menuitem"
+                          disabled={actionsDisabled}
+                          onclick={() => void addReaction(message, reaction)}
+                        >
+                          <span class="reaction-emoji">{reaction}</span>
+                          <span>{hasReaction ? "Remove reaction" : "React"}</span>
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="menu-wrap" data-card-menu>
+                  <button
+                    type="button"
+                    class="message-action-btn"
+                    title="Assign this message"
+                    aria-label="Assign message"
+                    aria-haspopup="menu"
+                    aria-expanded={messagePopover?.id === message.id &&
+                      messagePopover?.kind === "assign"}
+                    disabled={actionsDisabled}
+                    onclick={() => toggleMessagePopover(message.id, "assign")}
+                  >
+                    <UserPlus size={12} />
+                    <span>Assign</span>
+                  </button>
+                  {#if messagePopover?.id === message.id && messagePopover?.kind === "assign"}
+                    <div class="dropdown-menu message-menu" role="menu">
+                      <form class="assign-person" onsubmit={(event) => {
+                        event.preventDefault();
+                        if (assignee.trim()) void assignMessage(message, assignee.trim());
+                      }}>
+                        <input type="text" class="input" placeholder="Reviewer's name"
+                          aria-label="Reviewer's name" bind:value={assignee} />
+                        <button class="btn btn-sm" type="submit" disabled={!assignee.trim() || actionsDisabled}>Assign</button>
+                      </form>
+                      {#each store.people as person (person)}
+                        <button
+                          type="button"
+                          class="menu-item"
+                          role="menuitem"
+                          disabled={actionsDisabled}
+                          onclick={() => void assignMessage(message, person)}
+                        >
+                          <span>{person}</span>
+                          {#if message.assignee !== null && sameActor(message.assignee, person)}
+                            <Check size={12} />
+                          {/if}
+                        </button>
+                      {/each}
+                      {#if message.assignee !== null}
+                        <div class="menu-sep"></div>
+                        <button
+                          type="button"
+                          class="menu-item"
+                          role="menuitem"
+                          disabled={actionsDisabled}
+                          onclick={() => void assignMessage(message, "")}
+                        >
+                          <span>Unassign</span>
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+
+                {#if mine}
+                  <button
+                    type="button"
+                    class="message-action-btn"
+                    title="Edit message"
+                    aria-label="Edit message"
+                    disabled={actionsDisabled}
+                    onclick={() => void startEdit(message)}
+                  >
+                    <Pencil size={12} />
+                    <span>Edit</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="message-action-btn"
+                    title="Delete message"
+                    aria-label="Delete message"
+                    disabled={actionsDisabled}
+                    onclick={() => void askDelete(message)}
+                  >
+                    <Trash size={12} />
+                    <span>Delete</span>
+                  </button>
+                {/if}
+              </div>
             {/if}
-          </div>
-
-          {#if reason}
-            <p class="proposal-reason">{reason}</p>
-          {/if}
-
-          {#if proposal.accept_contributors.length > 0}
-            <p class="accepted-by">
-              Approved by {proposal.accept_contributors.join(", ")}
-            </p>
-          {/if}
-
-          {#if proposal.verdict === "pending" && !isResolved}
-            <div class="proposal-actions">
-              <button
-                type="button"
-                class="btn btn-success btn-sm"
-                disabled={store.busy || !discussion.synced || discussion.health !== "clean"}
-                title="Accept and apply this change to the document"
-                onclick={() =>
-                  void store.acceptAndApplySuggestion(
-                    discussion,
-                    proposal.version.id,
-                  )}
-              >
-                <Check size={13} />
-                <span>Accept</span>
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={store.busy}
-                title="Reject this suggestion"
-                onclick={() =>
-                  void store.decideProposal(
-                    discussion,
-                    proposal.version.id,
-                    "reject",
-                  )}
-              >
-                <X size={13} />
-                <span>Reject</span>
-              </button>
-            </div>
-          {:else if proposal.verdict === "accepted" && !applied && !isResolved && discussion.conflict === null}
-            <div class="proposal-actions">
-              <button
-                type="button"
-                class="btn btn-primary btn-sm"
-                disabled={store.busy || !discussion.synced || discussion.health !== "clean"}
-                onclick={() => void store.applyAccepted(discussion.id)}
-              >
-                <CheckCheck size={13} />
-                <span>Apply accepted edit</span>
-              </button>
-            </div>
           {/if}
         </div>
       {/each}
     </div>
   {/if}
 
-  {#if conversationEvents.length > 0}
-    <div class="thread-messages">
-      {#each conversationEvents as message, idx (message.id)}
-        <div class="message" class:is-reply={idx > 0}>
-          {#if idx > 0}
-            <div class="message-author">{message.actor ?? "Reviewer"}</div>
-          {/if}
-          <p class="message-body">{message.text}</p>
-        </div>
-      {/each}
-    </div>
-  {/if}
-
-  {#if showReviseForm}
-    <form
-      class="revise-form"
-      onclick={(event) => event.stopPropagation()}
-      onsubmit={(event) => {
-        event.preventDefault();
-        void submitRevision();
-      }}
-    >
-      <label class="field-label">
-        <span>Proposed replacement</span>
-        <textarea
-          class="textarea"
-          rows={2}
-          placeholder="Replacement text (empty to delete)"
-          bind:value={reviseReplacement}
-        ></textarea>
-      </label>
-      <input
-        type="text"
-        class="input"
-        placeholder="Reason (optional)"
-        bind:value={reviseReason}
-      />
-      <div class="revise-actions">
-        <button type="submit" class="btn btn-primary btn-sm" disabled={submitting}>
-          Suggest revision
-        </button>
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          onclick={() => (showReviseForm = false)}
-        >
-          Cancel
-        </button>
-      </div>
-    </form>
-  {/if}
-
-  {#if discussion.health !== "bad" && !discussion.opaque_quarantined}
+  {#if selected && !readOnly}
     <form
       class="reply-bar"
-      onclick={(event) => event.stopPropagation()}
       onsubmit={(event) => {
         event.preventDefault();
         void sendReply();
       }}
     >
-      <input
-        type="text"
+      <MentionInput
+        bind:input={replyInput}
+        value={replyText}
+        oninput={(next) => {
+          store.replyDrafts[discussion.id] = next;
+        }}
+        people={store.people}
+        label={isResolved ? "Reply to reopen" : "Reply"}
+        placeholder={isResolved
+          ? "Reply to reopen... (Ctrl+Enter to send)"
+          : "Reply... (Ctrl+Enter to send)"}
+        rows={Math.min(5, Math.max(1, replyText.split("\n").length))}
+        disabled={submitting}
         class="reply-input"
-        placeholder={isResolved ? "Reply to reopen..." : "Reply..."}
-        bind:value={replyText}
-        disabled={submitting || store.busy}
+        onsubmit={() => void sendReply()}
+        oncancel={() => card.focus({ preventScroll: true })}
       />
       {#if replyText.trim().length > 0}
         <button
           type="submit"
           class="icon-btn send-btn"
-          title="Send reply"
+          title="Send reply (Ctrl+Enter)"
+          aria-label={isResolved ? "Reopen discussion" : "Send reply"}
           disabled={submitting || store.busy}
         >
           {#if isResolved}
@@ -597,35 +938,6 @@
         </button>
       {/if}
     </form>
-  {/if}
-
-  {#if showDetails}
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="tech-details" onclick={(event) => event.stopPropagation()}>
-      <div class="tech-grid">
-        <span>ID</span><code>{shortId(discussion.id, 12)}</code>
-        <span>Occurrence</span><code>{shortId(discussion.occurrence, 12)}</code>
-        <span>Anchor</span>
-        <code>
-          {discussion.anchor.marker_endpoint - discussion.anchor.byte_length}..{discussion.anchor.marker_endpoint}
-          ({discussion.anchor.byte_length}B)
-        </code>
-        <span>Fragment SHA-1</span><code>{shortHash(discussion.anchor.expected_sha1)}</code>
-        {#if discussion.root}
-          <span>Merkle root</span><code>{shortHash(discussion.root)}</code>
-        {/if}
-        {#if discussion.marker_span}
-          <span>Marker span</span><code>{formatSpan(discussion.marker_span)}</code>
-        {/if}
-      </div>
-      {#if discussion.events.length > 0}
-        <div class="tech-log">
-          {#each discussion.events as event (event.id)}
-            <div class="tech-log-item">{summarizeSystemEvent(event)}</div>
-          {/each}
-        </div>
-      {/if}
-    </div>
   {/if}
 </article>
 
@@ -655,10 +967,6 @@
 
   .card.is-desync {
     border-left: 3px solid var(--warn);
-  }
-
-  .card.is-bad {
-    border-left: 3px solid var(--danger);
   }
 
   .card.is-resolved {
@@ -750,6 +1058,17 @@
     flex-direction: column;
   }
 
+  .message-menu {
+    left: 0;
+    right: auto;
+    min-width: 176px;
+    max-height: 230px;
+    overflow: auto;
+  }
+
+  .assign-person { display: flex; padding: 3px; }
+  .assign-person input { min-width: 0; }
+
   .menu-item {
     display: flex;
     align-items: center;
@@ -764,8 +1083,13 @@
     text-align: left;
   }
 
-  .menu-item:hover {
+  .menu-item:hover:not(:disabled) {
     background: var(--bg-hover);
+  }
+
+  .menu-item:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
   }
 
   .menu-sep {
@@ -806,6 +1130,11 @@
     line-height: 1.4;
   }
 
+  .callout-next {
+    font-size: 11.5px;
+    opacity: 0.9;
+  }
+
   .callout-warn {
     background: var(--warn-soft);
     border: 1px solid var(--warn-border);
@@ -825,17 +1154,63 @@
     font-weight: 600;
   }
 
-  .conflict-effect {
+  .conflict-options {
     display: flex;
-    align-items: baseline;
-    gap: 6px;
-    font-size: 11.5px;
+    flex-direction: column;
+    gap: 5px;
+    width: 100%;
+  }
+
+  .conflict-option {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--danger-border);
+    background: var(--bg-paper);
+    color: var(--text-primary);
+    font-size: 12px;
+    text-align: left;
+  }
+
+  button.conflict-option:hover {
+    background: var(--bg-hover);
+  }
+
+  .conflict-effect-text {
+    font-weight: 500;
+    overflow-wrap: anywhere;
   }
 
   .proposals-stack {
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .proposal-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .proposal-tab {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    border-radius: var(--radius-pill);
+    padding: 2px 8px;
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+
+  .proposal-tab.is-active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
   }
 
   .proposal-box {
@@ -920,6 +1295,15 @@
     margin: 0;
     font-size: 12px;
     color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .proposal-reason :global(p) {
+    margin: 0 0 0.4em;
+  }
+
+  .proposal-reason :global(p:last-child) {
+    margin-bottom: 0;
   }
 
   .accepted-by {
@@ -958,54 +1342,204 @@
     font-size: 13px;
     line-height: 1.48;
     color: var(--text-primary);
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
 
-  .revise-form {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
+  .message-body :global(p) {
+    margin: 0 0 0.45em;
   }
 
-  .field-label {
+  .message-body :global(p:last-child) {
+    margin-bottom: 0;
+  }
+
+  .message-body :global(ul),
+  .message-body :global(ol) {
+    margin: 0.2em 0 0.45em;
+    padding-left: 1.4em;
+  }
+
+  .message-body :global(pre) {
+    margin: 0.4em 0;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+
+  .message-body :global(blockquote) {
+    margin: 0.4em 0;
+    padding: 0.2em 0 0.2em 0.8em;
+  }
+
+  .message-meta {
     display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 11.5px;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11px;
+  }
+
+  .message-time {
     color: var(--text-muted);
   }
 
-  .revise-actions {
+  .message-edited {
+    color: var(--text-muted);
+    font-style: italic;
+  }
+
+  .assignee-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+  }
+
+  .assignee-badge.is-me {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .reactions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .reaction-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.35;
+  }
+
+  button.reaction-pill {
+    cursor: pointer;
+  }
+
+  button.reaction-pill:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-default);
+  }
+
+  button.reaction-pill:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .reaction-pill.is-mine {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .reaction-count {
+    font-size: 11px;
+    font-weight: 600;
+    color: inherit;
+  }
+
+  .reaction-emoji {
+    font-size: 14px;
+    line-height: 1;
+  }
+
+  .message-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+
+  .message-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: none;
+    background: transparent;
+    padding: 2px 5px;
+    border-radius: 4px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .message-action-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .message-action-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .delete-confirm {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--danger);
+  }
+
+  .edit-form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .edit-actions {
     display: flex;
     gap: 6px;
   }
 
   .reply-bar {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     gap: 4px;
     border-top: 1px solid var(--border-subtle);
     padding-top: 7px;
   }
 
-  .reply-input {
+  .reply-bar :global(.mention-field) {
     flex: 1 1 auto;
+    min-width: 0;
+    width: auto;
+  }
+
+  :global(textarea.reply-input) {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    resize: none;
+    font-family: inherit;
     border: none;
     background: transparent;
     padding: 4px 2px;
     font-size: 12.5px;
     color: var(--text-primary);
+    box-shadow: none;
   }
 
-  .reply-input:focus {
+  :global(textarea.reply-input:focus) {
     outline: none;
+    border: none;
+    box-shadow: none;
   }
 
-  .reply-input::placeholder {
+  :global(textarea.reply-input::placeholder) {
     color: var(--text-muted);
   }
 
@@ -1013,43 +1547,6 @@
     width: 24px;
     height: 24px;
     color: var(--accent);
-  }
-
-  .tech-details {
-    border-top: 1px dashed var(--border-default);
-    padding-top: 8px;
-    font-size: 11px;
-    color: var(--text-muted);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .tech-grid {
-    display: grid;
-    grid-template-columns: auto 1fr;
-    gap: 3px 10px;
-    align-items: baseline;
-  }
-
-  .tech-grid code {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    color: var(--text-secondary);
-    overflow-wrap: anywhere;
-  }
-
-  .tech-log {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    border-top: 1px solid var(--border-subtle);
-    padding-top: 5px;
-  }
-
-  .tech-log-item {
-    font-size: 11px;
-    color: var(--text-muted);
   }
 
   .muted {

@@ -9,6 +9,7 @@
     Link2,
     List,
     ListOrdered,
+    MessageSquarePlus,
     Minus,
     Quote,
     Redo2,
@@ -37,7 +38,7 @@
   const canUndoRedo = $derived(
     store.view !== null &&
       !store.view.ambiguous &&
-      store.interactionMode === "editing",
+      store.interactionMode !== "viewing",
   );
   const canFormat = $derived(
     store.view !== null &&
@@ -115,6 +116,7 @@
       type="button"
       class="icon-btn"
       title="Undo (Mod+Z)"
+      data-history-command
       disabled={!canUndoRedo}
       onclick={() => runAndFocus(() => store.getEditor()?.undo())}
     >
@@ -124,6 +126,7 @@
       type="button"
       class="icon-btn"
       title="Redo (Mod+Shift+Z)"
+      data-history-command
       disabled={!canUndoRedo}
       onclick={() => runAndFocus(() => store.getEditor()?.redo())}
     >
@@ -201,7 +204,7 @@
         type="button"
         class="icon-btn"
         class:is-active={fmt.linkHref !== null || store.linkPopoverOpen}
-        title="Insert or edit link"
+        title="Insert or edit link (Mod+K)"
         disabled={!canFormat}
         onclick={openLinkPopover}
       >
@@ -390,6 +393,19 @@
   {/if}
 
   <div class="bar-spacer"></div>
+
+  <button
+    type="button"
+    class="icon-btn"
+    data-add-comment
+    title="Add comment (Ctrl+Alt+M)"
+    aria-label="Add comment"
+    disabled={!store.view || store.view.ambiguous || store.interactionMode === "viewing"}
+    onmousedown={(event) => event.preventDefault()}
+    onclick={() => store.startDraftComment()}
+  >
+    <MessageSquarePlus size={15} />
+  </button>
 
   <div class="bar-group">
     <button

@@ -30,6 +30,7 @@ import type {
   ReplyRequest,
   ResolveRequest,
   ResolveSemanticConflictsRequest,
+  ReviewRequest,
   SemanticMergeRequest,
   SemanticMergeView,
   SuggestRequest,
@@ -101,6 +102,11 @@ export interface TeffBackend {
     path: string,
     expected: string,
     request: ApplyAcceptedRequest,
+  ): Promise<DocumentView>;
+  review(
+    path: string,
+    expected: string,
+    request: ReviewRequest,
   ): Promise<DocumentView>;
   directEdit(
     path: string,
@@ -174,6 +180,8 @@ export function createTauriBackend(): TeffBackend {
       invoke<DocumentView>("decide", { path, expected, request }),
     applyAccepted: (path, expected, request) =>
       invoke<DocumentView>("apply_accepted", { path, expected, request }),
+    review: (path, expected, request) =>
+      invoke<DocumentView>("review", { path, expected, request }),
     directEdit: (path, expected, request) =>
       invoke<DocumentView>("direct_edit", { path, expected, request }),
     recoverDocument: (path, expected, request) =>

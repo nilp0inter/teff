@@ -1,16 +1,12 @@
 <script lang="ts">
-  import {
-    AlertTriangle,
-    MessageSquare,
-    MessageSquarePlus,
-    Sparkles,
-    X,
-  } from "@lucide/svelte";
-  import type { DiscussionView } from "../api/types";
-  import type { MarginFilter, TeffStore } from "../state/appStore.svelte";
-  import { focusOnMount } from "../ui/actions";
+  import { History, MessageSquarePlus, X } from "@lucide/svelte";
+  import { tick } from "svelte";
+  import type { TeffStore } from "../state/appStore.svelte";
+  import { forYou, messages } from "../ui/conversation";
   import { compactSnippet } from "../ui/format";
   import DiscussionCard from "./DiscussionCard.svelte";
+  import MentionInput from "./MentionInput.svelte";
+  import ReviewText from "./ReviewText.svelte";
 
   interface Props {
     store: TeffStore;
@@ -19,13 +15,7 @@
 
   let { store, anchorTops }: Props = $props();
 
-  let commentDraftText = $state("");
-  let lastCommentDraftKey = $state<string | null>(null);
-  let suggestionReplacement = $state("");
-  let suggestionReason = $state("");
-  let suggestionComment = $state("");
-  let suggestionTextarea = $state<HTMLTextAreaElement | null>(null);
-  let lastPopoverDraftKey = $state<string | null>(null);
+  let commentInput = $state<HTMLTextAreaElement | null>(null);
   let submitting = $state(false);
   let listHost = $state<HTMLDivElement | null>(null);
   let stackHost = $state<HTMLDivElement | null>(null);
@@ -34,76 +24,40 @@
     canvasTop: 0,
     canvasScrollTop: 0,
     marginTop: 0,
-    marginScrollTop: 0,
     stackTop: 0,
   });
 
-  // Sync draft suggestion input when a new capture starts or updates inline.
-  // Only focus the sidebar textarea ONCE when a popover suggestion opens —
-  // never steal focus while typing inline OR while typing in the optional note input.
   $effect(() => {
-    const draft = store.draftSuggestion;
-    if (draft !== null) {
-      suggestionReplacement = draft.replacement;
-      suggestionReason = draft.reason;
-      suggestionComment = draft.comment;
-      if (draft.source === "popover") {
-        const key = `${draft.range.start}:${draft.range.end}:${draft.originalText}`;
-        if (lastPopoverDraftKey !== key) {
-          lastPopoverDraftKey = key;
-          requestAnimationFrame(() => suggestionTextarea?.focus());
-        }
-      } else {
-        lastPopoverDraftKey = null;
-      }
-    } else {
-      lastPopoverDraftKey = null;
-    }
-  });
-
-  // Scroll the selected card cleanly into view inside the right margin.
-  $effect(() => {
-    const selectedId = store.selectedDiscussionId;
-    if (selectedId === null || listHost === null) return;
-    const card = listHost.querySelector<HTMLElement>(
-      `[data-card-discussion-id="${selectedId}"]`,
-    );
-    card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (!store.commentFocus) return;
+    store.commentFocus = false;
+    void tick().then(() => commentInput?.focus());
   });
 
   $effect(() => {
-    const draft = store.draftComment;
-    if (draft === null) {
-      lastCommentDraftKey = null;
-      commentDraftText = "";
-      return;
-    }
-    const key = `${draft.range.start}:${draft.range.end}`;
-    if (lastCommentDraftKey !== key) {
-      lastCommentDraftKey = key;
-      commentDraftText = "";
-    }
+    const id = store.focusReplyId;
+    if (!id) return;
+    store.focusReplyId = null;
+    void tick().then(() => {
+      listHost?.querySelector<HTMLElement>(
+        `[data-card-discussion-id="${CSS.escape(id)}"] .reply-input`,
+      )?.focus();
+    });
   });
 
   $effect(() => {
-    if (store.draftSuggestion?.source !== "popover") return undefined;
-    const handleOutside = (event: MouseEvent): void => {
-      if (
-        event.target instanceof Element &&
-        event.target.closest(".composer-suggestion") !== null
-      ) {
-        return;
-      }
-      store.cancelDraftSuggestion();
-    };
-    window.addEventListener("mousedown", handleOutside);
-    return () => window.removeEventListener("mousedown", handleOutside);
+    const id = store.selectedDiscussionId;
+    if (!id || !listHost) return;
+    const frame = requestAnimationFrame(() => {
+      listHost?.querySelector(`[data-card-discussion-id="${CSS.escape(id)}"]`)
+        ?.scrollIntoView({ block: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
   });
 
   $effect(() => {
     void store.view;
     void store.draftComment;
-    void store.draftSuggestion;
+    void store.historyOpen;
     void store.surfaceMode;
     void store.interactionMode;
     void filteredDiscussions;
@@ -119,7 +73,6 @@
         canvasTop: canvasRect?.top ?? 0,
         canvasScrollTop: canvasScroller?.scrollTop ?? 0,
         marginTop: marginRect.top,
-        marginScrollTop: listHost.scrollTop,
         stackTop:
           stackRect === undefined
             ? 0
@@ -129,7 +82,6 @@
         next.canvasTop !== layoutMetrics.canvasTop ||
         next.canvasScrollTop !== layoutMetrics.canvasScrollTop ||
         next.marginTop !== layoutMetrics.marginTop ||
-        next.marginScrollTop !== layoutMetrics.marginScrollTop ||
         next.stackTop !== layoutMetrics.stackTop
       ) {
         layoutMetrics = next;
@@ -137,7 +89,6 @@
     };
     const onScroll = (): void => updateMetrics();
     canvasScroller?.addEventListener("scroll", onScroll, { passive: true });
-    listHost.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("resize", onScroll);
     const observer =
       typeof ResizeObserver !== "undefined"
@@ -150,400 +101,148 @@
     return () => {
       cancelAnimationFrame(raf);
       canvasScroller?.removeEventListener("scroll", onScroll);
-      listHost?.removeEventListener("scroll", onScroll);
       window.removeEventListener("resize", onScroll);
       observer?.disconnect();
     };
   });
 
-  $effect(() => {
-    void filteredDiscussions;
-    void anchorTops;
-    void store.draftComment;
-    void store.draftSuggestion;
-    if (listHost === null) return undefined;
-    const raf = requestAnimationFrame(() => {
-      if (listHost === null) return;
-      const next: Record<string, number> = {};
-      let changed = false;
-      for (const slot of listHost.querySelectorAll<HTMLElement>(
-        ".card-slot",
-      )) {
-        const id = slot.dataset["cardSlotId"];
-        if (id === undefined) continue;
-        const target = slot.querySelector<HTMLElement>(".card") ?? slot;
-        const height = Math.ceil(target.getBoundingClientRect().height);
-        next[id] = height;
-        if (cardHeights[id] !== height) changed = true;
-      }
-      if (
-        changed ||
-        Object.keys(next).length !== Object.keys(cardHeights).length
-      ) {
-        cardHeights = next;
-      }
-    });
-    return () => cancelAnimationFrame(raf);
-  });
-
-  function needsAttention(d: DiscussionView): boolean {
-    return (
-      !d.synced ||
-      d.health !== "clean" ||
-      d.conflict !== null ||
-      d.opaque_quarantined ||
-      d.proposals.some((p) => p.verdict === "opposed")
-    );
-  }
-
+  const composing = $derived(!store.historyOpen && store.draftComment && store.interactionMode !== "viewing");
   const filteredDiscussions = $derived.by(() => {
-    const all = store.view?.discussions ?? [];
-    const filtered = all.filter((d) => {
-      switch (store.marginFilter) {
-        case "open":
-          return d.thread_status !== "resolved";
-        case "attention":
-          return needsAttention(d);
-        case "resolved":
-          return d.thread_status === "resolved";
-        case "all":
-          return true;
-      }
-    });
-    // Sort by document top-to-bottom reading position.
-    return [...filtered].sort((left, right) => {
-      const topL = anchorTops[left.id];
-      const topR = anchorTops[right.id];
-      if (topL !== undefined && topR !== undefined && topL !== topR) {
-        return topL - topR;
-      }
-      return left.anchor.marker_endpoint - right.anchor.marker_endpoint;
-    });
+    if (store.historyOpen) {
+      const query = store.historyQuery.trim().toLowerCase();
+      return store.discussions.filter((d) => {
+        if (store.marginFilter === "open" && d.thread_status === "resolved") return false;
+        if (store.marginFilter === "resolved" && d.thread_status !== "resolved") return false;
+        if (store.marginFilter === "mine" && !forYou(d, store.effectiveActor)) return false;
+        if (store.marginFilter === "unread" && !store.unread.has(d.id) && store.selectedDiscussionId !== d.id) return false;
+        return !query || d.events.some((e) => e.actor?.toLowerCase().includes(query)) ||
+          messages(d).some((m) => m.text.toLowerCase().includes(query)) ||
+          store.proposalChoices(d).some((p) => p.version.effect.toLowerCase().includes(query));
+      }).sort((a, b) => (b.events.at(-1)?.id ?? "").localeCompare(a.events.at(-1)?.id ?? ""));
+    }
+    return [...store.openThreads].sort((a, b) => a.anchor.marker_endpoint - b.anchor.marker_endpoint);
   });
 
   const slotLayout = $derived.by(() => {
     const tops: Record<string, number> = {};
-    let cursor = 0;
-    let maxBottom = 0;
+    const viewportOffset = layoutMetrics.canvasTop - layoutMetrics.canvasScrollTop -
+      layoutMetrics.marginTop - layoutMetrics.stackTop;
     const gap = 10;
-    for (const discussion of filteredDiscussions) {
-      const anchorDocTop = anchorTops[discussion.id];
-      let desired: number | null = null;
-      if (anchorDocTop !== undefined) {
-        const anchorViewportTop =
-          layoutMetrics.canvasTop +
-          anchorDocTop -
-          layoutMetrics.canvasScrollTop;
-        const desiredInScroll =
-          anchorViewportTop -
-          layoutMetrics.marginTop +
-          layoutMetrics.marginScrollTop;
-        desired = desiredInScroll - layoutMetrics.stackTop;
+    const composerTop = Math.max(0, (anchorTops["composer"] ?? 0) + viewportOffset);
+    let cursor = 0;
+    if (composing) {
+      // Give the input the quoted line. Shift nearby threads, not the input.
+      tops["composer"] = composerTop;
+    }
+    for (const d of filteredDiscussions) {
+      const height = cardHeights[d.id] ?? 0;
+      const desired = (anchorTops[d.id] ?? 0) + viewportOffset;
+      let top = store.historyOpen ? cursor : Math.max(cursor, desired);
+      if (composing && top + height + gap > composerTop) {
+        top = Math.max(top, composerTop + (cardHeights["composer"] ?? 0) + gap);
       }
-      const height = cardHeights[discussion.id] ?? 0;
-      const top = Math.max(
-        0,
-        Math.round(desired === null ? cursor : Math.max(cursor, desired)),
-      );
-      tops[discussion.id] = top;
-      cursor = top + height + (height > 0 ? gap : 0);
-      maxBottom = Math.max(maxBottom, top + height);
+      tops[d.id] = top;
+      cursor = top + height + gap;
     }
-    return { tops, height: Math.max(0, maxBottom) };
-  });
-
-  const filters = $derived.by<Array<{ id: MarginFilter; label: string; count?: number }>>(() => {
-    const list: Array<{ id: MarginFilter; label: string; count?: number }> = [
-      { id: "open", label: "Open", count: store.openDiscussionCount },
-    ];
-    if (store.attentionDiscussionCount > 0) {
-      list.push({
-        id: "attention",
-        label: "Attention",
-        count: store.attentionDiscussionCount,
-      });
-    }
-    list.push({ id: "resolved", label: "Resolved" });
-    list.push({ id: "all", label: "All" });
-    return list;
+    return { tops, height: Math.max(cursor, composing ? composerTop + (cardHeights["composer"] ?? 0) : 0) };
   });
 
   async function submitComment(): Promise<void> {
-    if (commentDraftText.trim().length === 0 || submitting) return;
-    submitting = true;
-    try {
-      const ok = await store.submitComment(commentDraftText);
-      if (ok) commentDraftText = "";
-    } finally {
-      submitting = false;
-    }
-  }
-
-  async function submitSuggestion(): Promise<void> {
     if (submitting) return;
     submitting = true;
     try {
-      const ok = await store.submitSuggestion(
-        suggestionReplacement,
-        suggestionReason,
-        suggestionComment,
-      );
-      if (ok) {
-        suggestionReplacement = "";
-        suggestionReason = "";
-        suggestionComment = "";
-      }
+      await store.submitComment();
     } finally {
       submitting = false;
     }
   }
 </script>
 
-<aside class="margin-rail" aria-label="Comments and suggestions">
+<aside class="margin-rail" aria-label={store.historyOpen ? "Comment history" : "Comments and suggestions"}>
   <div class="margin-header">
-    <div class="filter-pills" role="tablist">
-      {#each filters as item (item.id)}
-        <button
-          type="button"
-          role="tab"
-          aria-selected={store.marginFilter === item.id}
-          class="filter-pill"
-          class:is-active={store.marginFilter === item.id}
-          class:is-warn={item.id === "attention"}
-          onclick={() => (store.marginFilter = item.id)}
-        >
-          {#if item.id === "attention"}
-            <AlertTriangle size={11} />
-          {/if}
-          <span>{item.label}</span>
-          {#if item.count !== undefined && item.count > 0}
-            <span class="pill-count">{item.count}</span>
-          {/if}
-        </button>
-      {/each}
-    </div>
-
-    <button
-      type="button"
-      class="icon-btn mini"
-      title="Hide comments panel"
-      aria-label="Hide comments panel"
-      onclick={() => (store.marginOpen = false)}
-    >
+    {#if store.historyOpen}
+      <strong>Comment history</strong>
+    {:else}
+      <button type="button" class="btn btn-ghost btn-sm" onclick={() => store.showHistory()}>
+        <History size={15} /> Comment history
+      </button>
+    {/if}
+    <button type="button" class="icon-btn mini"
+      aria-label={store.historyOpen ? "Close history" : "Hide comments"}
+      title={store.historyOpen ? "Close history" : "Hide comments"}
+      onclick={() => {
+        if (store.historyOpen) {
+          store.historyOpen = false;
+          store.selectDiscussion(null);
+        } else store.displayComments("hidden");
+      }}>
       <X size={15} />
     </button>
   </div>
-
+  {#if store.historyOpen}
+    <div class="history-tools">
+      <input type="search" class="input" placeholder="Search comments or authors"
+        aria-label="Search comments or authors" bind:value={store.historyQuery} />
+      <select class="input" aria-label="Show comments" bind:value={store.marginFilter}
+        onchange={() => store.selectDiscussion(null)}>
+        <option value="all">All</option>
+        <option value="mine">For you</option>
+        <option value="unread">Unread ({store.unread.size})</option>
+        <option value="open">Open</option>
+        <option value="resolved">Resolved</option>
+      </select>
+    </div>
+  {/if}
+  {#if store.pendingCount && store.interactionMode !== "viewing" && !store.view?.ambiguous}
+    <div class="history-tools">
+      <button class="btn btn-sm" type="button" disabled={store.busy}
+        onclick={() => void store.previewAll("accept")}>Preview &amp; accept all</button>
+      <button class="btn btn-sm" type="button" disabled={store.busy}
+        onclick={() => void store.previewAll("reject")}>Reject all</button>
+    </div>
+  {/if}
   <div class="margin-scroll" bind:this={listHost}>
-    {#if store.draftComment !== null}
-      <form
-        class="composer-card composer-comment"
-        onsubmit={(event) => {
-          event.preventDefault();
-          void submitComment();
-        }}
-      >
-        <div class="composer-head">
-          <MessageSquarePlus size={14} />
-          <span>New comment</span>
-          <span class="composer-actor">{store.effectiveActor}</span>
-        </div>
-
-        {#if store.draftComment.excerpt.length > 0}
-          <div class="composer-excerpt">
-            {compactSnippet(store.draftComment.excerpt, 110)}
+    {#if filteredDiscussions.length === 0 && !composing}
+      <p class="empty-margin">{store.historyOpen ? "No matching comments" : "No open comments"}</p>
+    {/if}
+    <div class="cards-stack" bind:this={stackHost} style:min-height={`${slotLayout.height}px`}>
+      {#if composing && store.draftComment}
+        <form class="card-slot composer-card composer-comment"
+          bind:offsetHeight={cardHeights["composer"]}
+          style:top={`${slotLayout.tops["composer"] ?? 0}px`}
+          onsubmit={(event) => {
+            event.preventDefault();
+            void submitComment();
+          }}>
+          <div class="composer-head">
+            <MessageSquarePlus size={14} /> New comment
+            <span class="composer-actor">{store.effectiveActor}</span>
           </div>
-        {/if}
-
-        <textarea
-          class="textarea"
-          rows={3}
-          use:focusOnMount
-          placeholder="Add a comment... (Ctrl+Enter to post)"
-          bind:value={commentDraftText}
-          onkeydown={(event) => {
-            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-              event.preventDefault();
-              void submitComment();
-            } else if (event.key === "Escape") {
-              event.preventDefault();
-              commentDraftText = "";
-              store.cancelDraftComment();
-              store.getEditor()?.focus();
-            }
-          }}
-        ></textarea>
-
-        <div class="composer-actions">
-          <button
-            type="submit"
-            class="btn btn-primary btn-sm"
-            disabled={submitting || commentDraftText.trim().length === 0}
-          >
-            Comment
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            onclick={() => {
-              commentDraftText = "";
-              store.cancelDraftComment();
-              store.getEditor()?.focus();
-            }}
-          >
-            Cancel
-          </button>
-        </div>
-      </form>
-    {/if}
-
-    {#if store.draftSuggestion !== null}
-      <form
-        class="composer-card composer-suggestion"
-        onsubmit={(event) => {
-          event.preventDefault();
-          void submitSuggestion();
-        }}
-      >
-        <div class="composer-head suggestion-head">
-          <Sparkles size={14} />
-          <span>
-            {store.draftSuggestion.source === "inline"
-              ? "Suggesting inline..."
-              : "New suggestion"}
-          </span>
-          <span class="composer-actor">{store.effectiveActor}</span>
-        </div>
-
-        <div class="composer-diff">
-          {#if store.draftSuggestion.originalText.length > 0}
-            <span class="diff-del-mini">
-              {compactSnippet(store.draftSuggestion.originalText, 90)}
-            </span>
+          {#if store.draftComment.excerpt}
+            <div class="composer-excerpt">
+              <ReviewText text={compactSnippet(store.draftComment.excerpt, 110)} />
+            </div>
           {/if}
-          {#if store.draftSuggestion.source === "inline"}
-            {#if store.draftSuggestion.replacement.length > 0}
-              <span class="diff-ins-mini">
-                {compactSnippet(store.draftSuggestion.replacement, 120)}
-              </span>
-            {:else}
-              <span class="diff-del-hint">(delete)</span>
-            {/if}
-          {/if}
-        </div>
-
-        {#if store.draftSuggestion.source === "popover"}
-          <textarea
-            class="textarea"
-            rows={2}
-            bind:this={suggestionTextarea}
-            placeholder="Replacement text (leave empty to delete)"
-            bind:value={suggestionReplacement}
-            oninput={() =>
-              store.updateDraftSuggestionPreview(suggestionReplacement)}
-            onkeydown={(event) => {
-              if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-                event.preventDefault();
-                void submitSuggestion();
-              } else if (event.key === "Escape") {
-                store.cancelDraftSuggestion();
-                store.getEditor()?.focus();
-              }
-            }}
-          ></textarea>
-        {:else}
-          <p class="inline-hint">
-            Keep typing in the document. Click elsewhere or press
-            <kbd>Ctrl+Enter</kbd> to save.
-          </p>
-        {/if}
-
-        <input
-          type="text"
-          class="input"
-          placeholder="Add optional note..."
-          bind:value={suggestionReason}
-          oninput={() => {
-            if (store.draftSuggestion !== null) {
-              store.draftSuggestion = {
-                ...store.draftSuggestion,
-                reason: suggestionReason,
-              };
-            }
-          }}
-          onkeydown={(event) => {
-            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-              event.preventDefault();
-              void submitSuggestion();
-            } else if (event.key === "Escape") {
-              event.preventDefault();
-              store.cancelDraftSuggestion();
-              store.getEditor()?.focus();
-            }
-          }}
-        />
-
-        <div class="composer-actions">
-          <button
-            type="submit"
-            class="btn btn-success btn-sm"
-            disabled={submitting ||
-              suggestionReplacement === store.draftSuggestion.originalText}
-          >
-            Save suggestion
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            onclick={() => {
-              store.cancelDraftSuggestion();
-              store.getEditor()?.focus();
-            }}
-          >
-            Cancel
-          </button>
-        </div>
-      </form>
-    {/if}
-
-    {#if filteredDiscussions.length === 0 && store.draftComment === null && store.draftSuggestion === null}
-      <div class="empty-margin">
-        <div class="empty-icon">
-          <MessageSquare size={22} />
-        </div>
-        {#if store.marginFilter === "open"}
-          <p class="empty-title">No open threads</p>
-          <p class="empty-copy">
-            Highlight any text in the document to add a comment, or switch to
-            <strong>Suggesting</strong> mode to propose edits directly.
-          </p>
-        {:else if store.marginFilter === "resolved"}
-          <p class="empty-title">No resolved threads</p>
-        {:else}
-          <p class="empty-title">No matching discussions</p>
-        {/if}
-      </div>
-    {:else}
-      <div
-        class="cards-stack"
-        bind:this={stackHost}
-        style:min-height={`${slotLayout.height}px`}
-      >
-        {#each filteredDiscussions as discussion (discussion.id)}
-          <div
-            class="card-slot"
-            data-card-slot-id={discussion.id}
-            style:top={`${slotLayout.tops[discussion.id] ?? 0}px`}
-          >
-            <DiscussionCard
-              {store}
-              {discussion}
-              selected={discussion.id === store.selectedDiscussionId}
-            />
+          <MentionInput bind:input={commentInput} bind:value={store.draftComment.text}
+            people={store.people} label="New comment" placeholder="Add a comment or @mention"
+            rows={3} disabled={submitting} onsubmit={submitComment}
+            oncancel={() => store.cancelDraftComment()} />
+          <div class="composer-actions">
+            <button type="submit" class="btn btn-primary btn-sm" title="Comment (Ctrl+Enter)"
+              disabled={submitting || !store.draftComment.text.trim()}>Comment</button>
+            <button type="button" class="btn btn-ghost btn-sm" disabled={submitting}
+              onclick={() => store.cancelDraftComment()}>Cancel</button>
           </div>
-        {/each}
-      </div>
-    {/if}
+        </form>
+      {/if}
+      {#each filteredDiscussions as discussion (discussion.id)}
+        <div class="card-slot" bind:offsetHeight={cardHeights[discussion.id]}
+          style:top={`${slotLayout.tops[discussion.id] ?? 0}px`}>
+          {#if store.unread.has(discussion.id)}<span class="unread">Unread</span>{/if}
+          <DiscussionCard {store} {discussion} selected={discussion.id === store.selectedDiscussionId} />
+        </div>
+      {/each}
+    </div>
   </div>
 </aside>
 
@@ -569,48 +268,15 @@
     user-select: none;
   }
 
-  .filter-pills {
+  .history-tools {
     display: flex;
-    align-items: center;
-    gap: 3px;
-    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 12px;
   }
 
-  .filter-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px 8px;
-    border-radius: var(--radius-pill);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 12px;
-    font-weight: 500;
-    transition: background 0.12s ease, color 0.12s ease;
-  }
-
-  .filter-pill:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .filter-pill.is-active {
-    background: var(--bg-paper);
-    color: var(--text-primary);
-    font-weight: 600;
-    border-color: var(--border-subtle);
-    box-shadow: var(--shadow-xs);
-  }
-
-  .filter-pill.is-warn {
-    color: var(--warn);
-  }
-
-  .pill-count {
-    font-size: 10.5px;
-    color: var(--text-muted);
-  }
+  .history-tools input { min-width: 0; }
+  .history-tools select { width: auto; }
+  .unread { color: var(--accent); font-size: 12px; }
 
   .icon-btn.mini {
     width: 26px;
@@ -649,10 +315,6 @@
     box-shadow: var(--shadow-sm);
   }
 
-  .composer-suggestion {
-    border-color: var(--ok);
-  }
-
   .composer-head {
     display: flex;
     align-items: center;
@@ -660,10 +322,6 @@
     font-size: 12.5px;
     font-weight: 600;
     color: var(--accent);
-  }
-
-  .composer-head.suggestion-head {
-    color: var(--ok);
   }
 
   .composer-actor {
@@ -682,45 +340,6 @@
     border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   }
 
-  .composer-diff {
-    font-size: 12px;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-    align-items: baseline;
-  }
-
-  .diff-del-mini {
-    background: var(--suggest-del-bg);
-    color: var(--suggest-del-text);
-    text-decoration: line-through;
-    padding: 2px 6px;
-    border-radius: 4px;
-    display: inline-block;
-  }
-
-  .diff-ins-mini {
-    background: var(--suggest-ins-bg);
-    color: var(--suggest-ins-text);
-    padding: 2px 6px;
-    border-radius: 4px;
-    font-weight: 500;
-    display: inline-block;
-  }
-
-  .diff-del-hint {
-    font-size: 11.5px;
-    font-style: italic;
-    color: var(--text-muted);
-  }
-
-  .inline-hint {
-    margin: 0;
-    font-size: 11.5px;
-    color: var(--text-muted);
-    line-height: 1.4;
-  }
-
   .composer-actions {
     display: flex;
     align-items: center;
@@ -737,29 +356,4 @@
     color: var(--text-muted);
   }
 
-  .empty-icon {
-    width: 44px;
-    height: 44px;
-    border-radius: 999px;
-    background: var(--bg-paper);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-muted);
-    margin-bottom: 4px;
-  }
-
-  .empty-title {
-    margin: 0;
-    font-size: 13.5px;
-    font-weight: 600;
-    color: var(--text-secondary);
-  }
-
-  .empty-copy {
-    margin: 0;
-    font-size: 12.5px;
-    line-height: 1.5;
-  }
 </style>

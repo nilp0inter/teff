@@ -190,182 +190,101 @@ Users see the document in four ways:
   selected fragment, and the footnote's first line shows the summary. The Public
   view omits the indented `<details>` metadata block; the raw file retains it.
   Definitions are kept sorted at the document end by discussion UUID.
-- **Rendered editor**: body B is shown without Teff markers. A discussion's
-  selected range is highlighted with a clickable pin `#N` at its end. A pending
-  or decided suggestion range is highlighted, and a zero-length suggestion (for
-  example an insertion) uses a `Δ` marker. Hover titles show the summary and
-  status. If anchor text is ambiguous or unmapped in the rendered view, the
-  discussion is flagged **unresolved in rendered view** and cannot be selected
-  there; use **Source** mode or reattach it.
-- **Source editor**: body B appears as exact Markdown source, without Teff
-  markers or Teff footnotes. Anchors map directly to UTF-8 byte ranges.
-- **Review panel**: each discussion card shows its `#N` summary, thread status
-  (`open`, `resolved`, `reopened`), health (`clean`, `desync`, `bad`), optional
-  `desynced` and `quarantined` badges, occurrence ID, anchor byte range,
-  expected fragment preview, stored and computed root, marker and definition
-  raw spans, events, proposals, and action controls. **Select range** selects the
-  anchor in the editor. Clicking a pin or a discussion title selects the
-  discussion card and highlights it.
+- **Rendered editor**: Teff shows your document with highlights for comments and proposed edits.
+  For a comment on Markdown punctuation, Teff marks its position in the rendered document.
+- **Source editor**: Teff shows the exact Markdown text without the review footnotes.
+- **Comment history**: Click the comment icon or press `Ctrl+Alt+Shift+A`.
+  Search by author or text. Select **For you** to find conversations that involve you.
 
-The summary line is generated from the latest event and is not edited directly.
-Typical summaries are:
-
-- `Comment by <actor>: <text>`
-- `Reply by <actor>: <text>`
-- `Suggestion by <actor>: <reason or replacement>`
-- `Accepted by <actor>`, `Rejected by <actor>`, or `Withdrawn by <actor>`
-- `Resolved by <actor>`
-- `Reattached by <actor>: <reason>`
-- `Recovered by <actor>: <reason>`
+Use **Expanded** for cards beside the text, **Minimized** for highlights only, or **Hidden** for an unmarked document.
+To see the integrity details, click the status at the bottom of the document.
 
 ## Comments, replies, resolution, and reopening
 
 ### Add a comment thread
 
-1. Select body text in the editor.
-2. In the **Selection** card, open **Add comment on selection**.
-3. Write the comment and click **Add comment**.
+1. Select text or put the cursor where you want the comment.
+2. Press `Ctrl+Alt+M` or click **Add comment** on the toolbar.
+3. Type your comment.
+4. Press `Ctrl+Enter` or click **Comment**.
 
-Teff creates one discussion footnote. Body B is unchanged; the raw file gains
-the marker, the footnote definition, and the new event. The discussion starts
-`open`, and its marker and summary appear in the Public view. The comment becomes
-the first `comment` event in the thread history.
+Teff adds a discussion footnote. The body text stays the same.
 
 ### Reply
 
-Open a discussion card's **Reply** section, write a reply, and click **Send
-reply**. Teff appends a `reply` event to that discussion, updates its summary and
-root, and leaves other discussions' bytes, records, and roots unchanged. A reply
-is allowed even when the target is desynchronized; desync blocks applying a
-suggestion, not reading, replying, resolving, or recording a decision.
+1. Click the comment or suggestion card.
+2. Type your reply. For a new line in any comment, press `Enter`.
+3. Press `Ctrl+Enter` or click the send button.
+
+To leave a reply unfinished, press `Esc`. The card keeps your draft while you review this file.
+With the card in focus, press `J` or `K` for the next or previous card.
+Press `R` to reply or `U` to return to the document.
+
+### Notify a reviewer
+
+Type `@` and the reviewer's full display name. You can also assign a message to a reviewer.
+The notification bell shows unread activity for the current file and review name.
+Other reviewers receive the changes through Git sync, not email.
+
+You can react to a message, or edit and delete your own messages.
+Teff keeps earlier text in the file history. Deletion does not erase confidential information from the file or Git.
+The review name identifies the author in the interface. It does not authenticate the author.
 
 ### Resolve
 
-Click **Resolve** on an open or reopened discussion. Teff records a `resolve`
-event carrying the reply event IDs already seen by the resolver. The marker and
-full history remain; nothing is deleted. Resolved discussions are still valid
-for commits and checks. Open threads and unresolved status never fail
-`teff check`.
+Click **Resolve discussion** on a comment, or press `E` with its card in focus.
+Teff keeps the discussion history and removes the highlight.
+For a suggestion, first accept or reject the change.
 
 ### Reopen
 
-When a thread is resolved, the card offers **Reopen with reply**. Write a
-follow-up and click **Reopen with reply**. The reply is added as a normal thread
-event and the thread status becomes `reopened`.
+1. In **Comment history**, select **Resolved**.
+2. Click **Reopen discussion** or send a reply.
 
-Resolution is based on the replies the resolver had seen. If a concurrent or
-merged history contains a same-thread reply that the resolver did not see, the
-thread reopens when the histories are combined, while the original resolution
-and all replies remain visible. A reply on a different discussion, even one
-sharing the same occurrence, does not reopen a resolved thread. The history
-disclosure **History (N)** lists events; clicking a card header selects the
-discussion.
+Teff shows the thread under **Open**. A new reply from a merge also reopens the thread
+if the reviewer did not see that reply before resolution. Replies on other threads do not affect it.
 
-## Suggestions, decisions, supersession, and reattachment
+## Suggest and review changes
 
-### Create a suggestion
+1. Select text and click **Suggest**. For an insertion, switch to **Suggesting** at the cursor.
+2. Type in the document or press `Delete` to suggest a deletion.
+3. To comment on the suggestion, press `Ctrl+Alt+M`.
 
-1. Select a body range.
-2. Open **Create suggestion on selection**.
-3. Enter the replacement Markdown (empty means delete the selection), an optional
-   reason, and an optional comment.
-4. Click **Create suggestion**.
+Teff saves suggestions automatically. To change your suggestion, click its inserted text and type.
+Use `Ctrl+Z` to undo a change or `Ctrl+Shift+Z` to redo it.
+To change the document directly, switch to **Editing**.
 
-The new discussion has a pending proposal version at the current document
-revision. Body B is unchanged until the effect is applied. The proposal records
-its own immutable anchor snapshot (byte length and SHA-1 digest), not the live
-discussion anchor. The proposal card shows its verdict badge (`pending`,
-`accepted`, `rejected`, `withdrawn`, or `opposed`), version number and ID, anchor
-byte range, replacement preview, and accepting contributors when present.
+### Review a suggestion
 
-### Add a proposal revision
+Click **Accept** to apply the change or **Reject** to keep the original text.
+If the edit is unsafe, Teff does not record an acceptance.
+If a passage has alternatives, review them one at a time in the document.
+An acceptance replaces the other known alternatives. It does not record rejections for them.
+If reviewers accepted incompatible edits independently, Teff does not choose a winner.
 
-In an existing discussion, open **Suggest revision**, enter a replacement and
-optional reason, and click **Add proposal revision**. This adds a new distinct
-proposal version. A new version does not inherit decisions from earlier
-versions; all pending alternatives remain visible as separate proposals. A
-suggestion revision requires a clean, synchronized target.
+### Review all suggestions
 
-### Accept, reject, or withdraw an exact version
+1. Click **Preview & accept all** or **Reject all**.
+2. Read the document preview.
+3. Click **Accept all** or **Reject all** to confirm. To leave the file unchanged, click **Back**.
 
-Each proposal card has **Accept**, **Reject**, and **Withdraw** buttons. The
-decision is recorded for the exact proposal version shown on that card. A
-decision for one version never transfers to another revision, and a later
-revision cannot be authorized by a decision on an earlier version.
+If a passage has competing alternatives, choose the change for that passage before you accept all suggestions.
+If the file changed after the preview, open a new preview.
 
-The desktop app sends the other proposal version IDs in the same discussion as
-`seen_versions`. Supersession is derived from history, not recorded as a
-rejection:
+### Move a comment
 
-- If an acceptance saw an undecided pending alternative at the same occurrence
-  with a different effect, that pending alternative is displayed with a
-  `superseded` badge. It is not a `rejected` decision, and no rejecting actor is
-  attributed.
-- Identical same-target, same-effect acceptances apply once and keep all
-  contributing actor labels under `accepted by: ...`.
-- If independent histories contain incompatible acceptances for one occurrence,
-  the document shows **Independent acceptance conflicts** and each discussion
-  shows **Acceptance conflict** with the competing effects and contributors.
-  No arrival order, commit time, or merge order selects a winner. Applying is
-  refused until the conflict is resolved outside that automatic path.
-- Contradictory decisions (for example accept and reject) on the same proposal
-  version produce the verdict `opposed`. This is an unsettled policy case: Teff
-  selects no winner and refuses to apply it.
-
-### Apply the accepted effect
-
-When a discussion has at least one accepted proposal, the discussion card shows
-**Apply accepted effect**. This is a separate step from recording the decision.
-Application succeeds only when:
-
-- the discussion has one sole accepted effect for its occurrence and no
-  independent acceptance conflict or opposed verdict;
-- the target is synchronized (the selected bytes still match the stored
-  fragment digest);
-- the discussion's metadata health is `clean` (not corrupt);
-- the document is not ambiguous;
-- the target byte range does not contain another discussion marker or overlap a
-  quarantined region;
-- the application does not partially overlap or nest another discussion in an
-  unsettled way.
-
-Applying replaces the selected body range with the accepted replacement, updates
-the discussion's anchor to the new fragment, recomputes its root, and shifts
-marker endpoints after the edit. Only the affected discussion's record and root
-change; other discussions remain independent. If the target changed externally,
-application is refused and the discussion shows **Target desynchronized**.
-Recording a decision on a stale or changed target does not authorize applying
-the old version to the new bytes.
-
-### Reattach a desynchronized discussion
-
-An external edit inside a discussion's selected fragment keeps the metadata
-intact but desynchronizes the anchor (`health: desync`, `synced: false`). The
-discussion remains readable; replies, resolutions, and decision recording are
-allowed, but creating a new proposal revision requires a synchronized target and
-applying is refused.
-
-To move the discussion to the current bytes:
-
-1. Select the new body range in the editor.
-2. Open **Reattach to selection**.
-3. Enter an explicit **Reason**.
-4. Click **Reattach to selection**.
-
-Reattachment gives the discussion a new occurrence ID and anchor computed from
-the new selection, appends a `reattach` event with actor and reason, and updates
-the discussion root and definition. Prior proposal versions remain in history,
-but their target snapshots are tied to the previous occurrence; create a fresh
-proposal version for the new target and decide it there. Reattachment does not
-remove history.
+Teff tracks the quoted passage during ordinary edits.
+If an external edit changes the passage, the conversation stays available.
+Use the card to move the comment. Select the new text and click **Move here**.
+Old suggestions do not apply to a new passage. Suggest a new change there.
 
 ## Desync, corruption, and ambiguous boundaries
 
 | State | UI indication | Reading and replies | Apply and writes | Commit | `teff check` |
 |---|---|---|---|---|---|
 | Clean, synchronized | `valid`, `clean` | Allowed | Allowed | Allowed | Exit 0 both modes |
-| Desynchronized target | `valid`, `desync` badge, `health: desync`, **Target desynchronized** | Reading, replies, resolve allowed | Apply and new proposal revisions refused until reattach | Allowed | Exit 0 default with warning; exit 1 with `--strict` |
-| Corrupt metadata (for example bad Merkle root or malformed XML) | `invalid`, `health: bad`, quarantine warning, **Corrupt or quarantined discussion metadata** | Reading allowed; edits to the corrupt target refused | Refused for the corrupt target; unrelated clean discussions can still be edited if bytes outside quarantine are untouched | Blocked until explicit recovery | Exit 1 both modes |
+| Desynchronized target | **Text changed** | Reading, replies, resolve allowed | Move the comment before you suggest another change | Allowed | Exit 0 default with warning, exit 1 with `--strict` |
+| Corrupt metadata (for example bad Merkle root or malformed XML) | Document repair notice | Use the document inspector for details | Teff protects damaged data and permits unrelated edits outside the affected area | Blocked until explicit recovery | Exit 1 both modes |
 | Ambiguous boundaries or invalid UTF-8 | `invalid`, `read-only`, `ambiguous` | Reading allowed; all ordinary writes disabled | All document writes refused | Refused | Exit 1 both modes |
 
 Desync is not corruption: Teff preserves the stored expectation and blocks

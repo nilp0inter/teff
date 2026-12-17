@@ -533,11 +533,23 @@ impl Document {
         }
 
         // Build body projection B from recognized markers and parsed definitions.
+        // The canonical blank-line separator immediately before each footer
+        // definition belongs to the footer, not to the projected body.
         let mut removed_spans: Vec<Range<usize>> = raw_markers
             .iter()
             .map(|marker| marker.span.clone())
             .collect();
         removed_spans.extend(raw_defs.iter().map(|definition| definition.span.clone()));
+        for definition in &raw_defs {
+            if let Some(index) = line_index_at(&lines, definition.header_span.start)
+                && index > 0
+            {
+                let previous = lines[index - 1];
+                if previous.end == definition.header_span.start && previous.text.trim().is_empty() {
+                    removed_spans.push(previous.start..previous.end);
+                }
+            }
+        }
         removed_spans.sort_by_key(|span| span.start);
         removed_spans = merge_non_overlapping(removed_spans);
         let mut body = Vec::with_capacity(text.len());

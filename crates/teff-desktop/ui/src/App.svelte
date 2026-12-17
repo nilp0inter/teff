@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { X } from "@lucide/svelte";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { isTauriRuntime } from "./api/backend";
   import ConflictModal from "./components/ConflictModal.svelte";
   import DocumentCanvas from "./components/DocumentCanvas.svelte";
   import InspectorDrawer from "./components/InspectorDrawer.svelte";
@@ -8,6 +10,7 @@
   import MarginPanel from "./components/MarginPanel.svelte";
   import QuickSwitcher from "./components/QuickSwitcher.svelte";
   import RecoveryModal from "./components/RecoveryModal.svelte";
+  import ReviewPreview from "./components/ReviewPreview.svelte";
   import SettingsModal from "./components/SettingsModal.svelte";
   import SyncPopover from "./components/SyncPopover.svelte";
   import TopBar from "./components/TopBar.svelte";
@@ -17,10 +20,99 @@
 
   let anchorTops = $state<Record<string, number>>({});
 
-  function handleGlobalKeydown(event: KeyboardEvent): void {
-    const mod = event.metaKey || event.ctrlKey;
+  let reviewPrefix = "";
 
-    if (mod && (event.key.toLowerCase() === "p" || event.key.toLowerCase() === "k")) {
+  async function enterDiscussion(prefix: string, suggestionsOnly: boolean): Promise<void> {
+    if (!store.view) return;
+    const threads = store.openThreads.filter((d) =>
+      d.thread_status !== "resolved" && (!suggestionsOnly || d.proposals.some((p) =>
+        p.version.occurrence === d.occurrence && !p.superseded && p.verdict === "pending")),
+    );
+    const start = (d: (typeof threads)[number]) => d.anchor.marker_endpoint - d.anchor.byte_length;
+    threads.sort((a, b) => start(a) - start(b));
+    const current = threads.findIndex((d) => d.id === store.selectedDiscussionId);
+    const cursor = store.getEditor()?.getSelectionRange()?.start ?? 0;
+    let target;
+    if (prefix === "e") {
+      target = threads[current] ?? threads.find((d) =>
+        start(d) <= cursor && d.anchor.marker_endpoint >= cursor);
+    } else if (prefix === "n") {
+      target = current >= 0 ? threads[current + 1] : threads.find((d) => start(d) >= cursor);
+      target ??= threads[0];
+    } else {
+      if (current >= 0) target = threads.at(current - 1);
+      else {
+        for (const thread of threads) {
+          if (start(thread) > cursor) break;
+          target = thread;
+        }
+        target ??= threads.at(-1);
+      }
+    }
+    if (!target) return;
+    store.getEditor()?.commitInlineSuggestDraft();
+    store.historyOpen = false;
+    store.selectDiscussion(target.id);
+    await tick();
+    document.querySelector<HTMLElement>(`[data-card-discussion-id="${CSS.escape(target.id)}"]`)
+      ?.focus({ preventScroll: true });
+  }
+
+  function handleGlobalKeydown(event: KeyboardEvent): void {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (store.bulkReview) {
+      if (event.key === "Escape") store.bulkReview = null;
+      return;
+    }
+    const mod = event.metaKey || event.ctrlKey;
+    const key = event.key.toLowerCase();
+    if (key === "control" || key === "meta" || key === "alt" || key === "shift") return;
+    const inField = event.target instanceof Element && event.target.closest("input, textarea, select");
+    const prefix = reviewPrefix;
+    reviewPrefix = "";
+
+    if (store.view && !inField && mod && (event.altKey || (event.ctrlKey && event.metaKey))) {
+      if (event.shiftKey && event.altKey) {
+        const mode = key === "x" ? "suggesting" : key === "z" ? "editing" : key === "c" ? "viewing" : null;
+        if (mode && (!store.view.ambiguous || mode === "viewing")) {
+          event.preventDefault();
+          store.setInteractionMode(mode);
+          return;
+        }
+        if (key === "a") {
+          event.preventDefault();
+          store.getEditor()?.commitInlineSuggestDraft();
+          store.showHistory();
+          return;
+        }
+      } else if (!event.shiftKey) {
+        if (key === "m" && event.altKey) {
+          event.preventDefault();
+          store.startDraftComment();
+          return;
+        }
+        if (key === "n" || key === "p" || key === "e") {
+          event.preventDefault();
+          reviewPrefix = key;
+          return;
+        }
+        if (prefix && (key === "c" || key === "u")) {
+          event.preventDefault();
+          void enterDiscussion(prefix, key === "u");
+          return;
+        }
+      }
+    }
+
+    if (mod && !event.altKey && key === "k" && !inField && store.view &&
+        !store.view.ambiguous && store.surfaceMode === "rendered" && store.interactionMode !== "viewing") {
+      event.preventDefault();
+      store.getEditor()?.commitInlineSuggestDraft();
+      store.linkPopoverOpen = true;
+      return;
+    }
+
+    if (mod && !event.altKey && key === "p") {
       event.preventDefault();
       store.quickSwitcherOpen = !store.quickSwitcherOpen;
       return;
@@ -38,16 +130,10 @@
       return;
     }
 
-    if (mod && event.altKey && event.key.toLowerCase() === "m") {
-      event.preventDefault();
-      store.startDraftComment(store.selection);
-      return;
-    }
-
     if (mod && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "s") {
       event.preventDefault();
-      void store.flushDirectEdits().then((ok) => {
-        if (ok) store.pushToast("info", "All changes saved to disk", 1800);
+      void store.flushDocument().then((ok) => {
+        if (ok) store.pushToast("info", "Document saved", 1800);
       });
       return;
     }
@@ -71,6 +157,10 @@
       } else if (store.findBarOpen) {
         store.findBarOpen = false;
         store.getEditor()?.focus();
+      } else if (store.selectedDiscussionId || store.historyOpen) {
+        store.historyOpen = false;
+        store.selectDiscussion(null);
+        store.getEditor()?.focus();
       }
     }
   }
@@ -80,6 +170,11 @@
       store.sidebarOpen = false;
     }
     void store.initialize();
+    const closeListener = isTauriRuntime()
+      ? getCurrentWindow().onCloseRequested(async (event) => {
+          if (!(await store.flushDocument())) event.preventDefault();
+        })
+      : null;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const onThemeChange = () => {
       if (store.theme === "system") store.applyTheme("system");
@@ -88,6 +183,7 @@
     window.addEventListener("keydown", handleGlobalKeydown);
 
     return () => {
+      void closeListener?.then((off) => off());
       media.removeEventListener("change", onThemeChange);
       window.removeEventListener("keydown", handleGlobalKeydown);
     };
@@ -97,7 +193,8 @@
     store.destroy();
   });
 
-  const showMargin = $derived(store.view !== null && store.marginOpen);
+  const showMargin = $derived(store.view !== null && (store.historyOpen ||
+    (store.commentDisplay === "expanded" && (store.openDiscussionCount > 0 || store.draftComment))));
 </script>
 
 <div class="shell">
@@ -117,6 +214,10 @@
       <MarginPanel {store} {anchorTops} />
     {/if}
   </main>
+
+  {#if store.bulkReview}
+    <ReviewPreview {store} />
+  {/if}
 
   {#if store.syncPopoverOpen}
     <SyncPopover {store} />

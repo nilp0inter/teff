@@ -6,9 +6,11 @@ import type { TeffBackend } from "./backend";
 import type {
   DiscussionView,
   DocumentView,
+  EventView,
   GitCommitSummary,
   GitStatusView,
   ProposalView,
+  ReviewRequest,
   WorkspaceListing,
 } from "./types";
 import { decodeUtf8, encodeUtf8 } from "../editor/offsets";
@@ -29,8 +31,40 @@ function fakeHash(text: string): string {
   return hex;
 }
 
-function makeUuid(seed: number): string {
-  return `0190a5e0-0000-7000-8000-${seed.toString(16).padStart(12, "0")}`;
+function createUuidv7Generator(): () => string {
+  let lastMillis = 0;
+  let sequence = 0;
+  const randomHex = (length: number): string => {
+    let out = "";
+    for (let i = 0; i < length; i += 1) {
+      out += Math.floor(Math.random() * 16).toString(16);
+    }
+    return out;
+  };
+  return () => {
+    let millis = Date.now();
+    if (millis < lastMillis) {
+      millis = lastMillis;
+    }
+    if (millis === lastMillis) {
+      sequence += 1;
+      if (sequence > 0xfff) {
+        lastMillis += 1;
+        sequence = 0;
+      }
+      millis = lastMillis;
+    } else {
+      lastMillis = millis;
+      sequence = 0;
+    }
+    const timestamp = Math.max(0, millis)
+      .toString(16)
+      .padStart(12, "0")
+      .slice(-12);
+    const randA = sequence.toString(16).padStart(3, "0");
+    const variant = "89ab"[Math.floor(Math.random() * 4)] ?? "8";
+    return `${timestamp.slice(0, 8)}-${timestamp.slice(8, 12)}-7${randA}-${variant}${randomHex(3)}-${randomHex(12)}`;
+  };
 }
 
 function findByteAnchor(body: string, needle: string): { end: number; len: number } {
@@ -167,9 +201,276 @@ function refreshDiscussionSync(doc: DocumentView): void {
   }
 }
 
+function eventAttribute(event: EventView, name: string): string | null {
+  const attribute = event.attributes.find((item) => item.name === name);
+  return attribute ? attribute.value : null;
+}
+
+function isMessageActionEvent(event: EventView): boolean {
+  return eventAttribute(event, "action") !== null;
+}
+
+function isBaseMessageEvent(event: EventView): boolean {
+  return (
+    (event.kind === "comment" || event.kind === "reply") &&
+    !isMessageActionEvent(event) &&
+    event.text !== null
+  );
+}
+
+interface ProjectedMessage {
+  text: string;
+  deleted: boolean;
+}
+
+function projectMessageState(
+  events: EventView[],
+): Map<string, ProjectedMessage> {
+  const projected = new Map<string, ProjectedMessage>();
+  for (const event of events) {
+    if (isMessageActionEvent(event)) {
+      const action = eventAttribute(event, "action");
+      const target = eventAttribute(event, "message_id");
+      const value = eventAttribute(event, "value") ?? "";
+      if (target === null) continue;
+      const state = projected.get(target);
+      if (state === undefined) continue;
+      if (action === "edit" && !state.deleted) {
+        state.text = value;
+      } else if (action === "delete") {
+        state.deleted = true;
+      }
+      continue;
+    }
+    if (isBaseMessageEvent(event)) {
+      projected.set(event.id, { text: event.text ?? "", deleted: false });
+    }
+  }
+  return projected;
+}
+
+function sanitizeSummary(text: string): string {
+  const cleaned = text
+    .replace(/[\u0000-\u001f\u007f\s]+/g, " ")
+    .trim()
+    .replace(/:$/, "")
+    .trim();
+  if (cleaned.length === 0) return "Discussion";
+  const characters = Array.from(cleaned);
+  if (characters.length <= 100) return cleaned;
+  return `${characters.slice(0, 100).join("")}...`;
+}
+
+function summarizeEvent(event: EventView): string {
+  const actor = event.actor ?? "unknown";
+  if (event.kind === "comment" || event.kind === "reply") {
+    const label = event.kind === "reply" ? "Reply" : "Comment";
+    return sanitizeSummary(`${label} by ${actor}: ${event.text ?? ""}`);
+  }
+  if (event.kind === "propose") {
+    const reason = event.reason?.trim() ?? "";
+    const fallback = event.version?.effect ?? "";
+    return sanitizeSummary(
+      `Suggestion by ${actor}: ${
+        reason.length > 0
+          ? reason
+          : fallback.length > 0
+            ? fallback
+            : "(delete)"
+      }`,
+    );
+  }
+  if (event.kind === "decide" || event.kind === "decision") {
+    const word =
+      event.decision === "accept"
+        ? "Accepted"
+        : event.decision === "reject"
+          ? "Rejected"
+          : event.decision === "withdraw"
+            ? "Withdrawn"
+            : event.decision ?? "Decided";
+    return sanitizeSummary(`${word} by ${actor}`);
+  }
+  if (event.kind === "resolve") return sanitizeSummary(`Resolved by ${actor}`);
+  if (event.kind === "reattach") {
+    return sanitizeSummary(`Reattached by ${actor}: ${event.reason ?? ""}`);
+  }
+  if (event.kind === "recover") {
+    return sanitizeSummary(`Recovered by ${actor}: ${event.reason ?? ""}`);
+  }
+  return sanitizeSummary(`${event.kind} by ${actor}`);
+}
+
+function renderDiscussionSummary(discussion: DiscussionView): string {
+  const projected = projectMessageState(discussion.events);
+  let summary: string | null = null;
+  for (const event of discussion.events) {
+    if (isMessageActionEvent(event)) continue;
+    if (event.kind === "comment" || event.kind === "reply") {
+      const state = projected.get(event.id);
+      if (state?.deleted) continue;
+      const actor = event.actor ?? "unknown";
+      const body = state ? state.text : event.text ?? "";
+      const label = event.kind === "reply" ? "Reply" : "Comment";
+      summary = sanitizeSummary(`${label} by ${actor}: ${body}`);
+      continue;
+    }
+    summary = summarizeEvent(event);
+  }
+  if (summary !== null) return summary;
+  const actions = discussion.events.filter(isMessageActionEvent);
+  const lastDelete = [...actions]
+    .reverse()
+    .find((event) => eventAttribute(event, "action") === "delete");
+  if (lastDelete !== undefined) {
+    const actor = lastDelete.actor ?? "unknown";
+    const targetId = eventAttribute(lastDelete, "message_id");
+    const target = targetId
+      ? discussion.events.find(
+          (event) =>
+            event.id === targetId &&
+            (event.kind === "comment" || event.kind === "reply"),
+        )
+      : undefined;
+    const label = target?.kind === "reply" ? "Reply" : "Comment";
+    return sanitizeSummary(`${label} deleted by ${actor}`);
+  }
+  const lastAction = actions.at(-1);
+  if (lastAction !== undefined) {
+    const actor = lastAction.actor ?? "unknown";
+    const name = eventAttribute(lastAction, "action") ?? "action";
+    return sanitizeSummary(`${name} by ${actor}`);
+  }
+  return "Discussion";
+}
+
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function proposalIsApplied(
+  doc: DocumentView,
+  discussion: DiscussionView,
+  proposal: ProposalView,
+): boolean {
+  if (
+    proposal.verdict !== "accepted" ||
+    proposal.version.occurrence !== discussion.occurrence ||
+    !discussion.synced
+  ) {
+    return false;
+  }
+  const bytes = encodeUtf8(doc.body);
+  const effect = encodeUtf8(proposal.version.effect);
+  if (discussion.anchor.byte_length !== effect.length) return false;
+  const end = discussion.anchor.marker_endpoint;
+  const start = end - discussion.anchor.byte_length;
+  if (start < 0 || end > bytes.length || start > end) return false;
+  return bytesEqual(bytes.slice(start, end), effect);
+}
+
+function isOrdinaryCommentAnchor(
+  discussion: DiscussionView,
+): boolean {
+  if (
+    !discussion.synced ||
+    discussion.health !== "clean" ||
+    discussion.opaque_quarantined
+  ) {
+    return false;
+  }
+  return !discussion.proposals.some(
+    (proposal) =>
+      proposal.verdict === "pending" ||
+      proposal.verdict === "opposed" ||
+      proposal.verdict === "accepted",
+  );
+}
+
+interface FollowEdit {
+  start: number;
+  end: number;
+  replacement: number[];
+}
+
+function followCommentAnchorRange(
+  start: number,
+  end: number,
+  edits: FollowEdit[],
+): { start: number; end: number } {
+  const mapBoundary = (position: number, isEnd: boolean): number => {
+    let deltaBefore = 0;
+    for (const edit of edits) {
+      const delta = edit.replacement.length - (edit.end - edit.start);
+      if (edit.start === edit.end && edit.start === position) {
+        if (isEnd) break;
+        deltaBefore += delta;
+      } else if (edit.end <= position) {
+        deltaBefore += delta;
+        if (edit.end === position) break;
+      } else if (edit.start < position) {
+        return Math.max(
+          0,
+          isEnd
+            ? edit.start + deltaBefore + edit.replacement.length
+            : edit.start + deltaBefore,
+        );
+      } else {
+        break;
+      }
+    }
+    return Math.max(0, position + deltaBefore);
+  };
+  return {
+    start: mapBoundary(start, false),
+    end: mapBoundary(end, true),
+  };
+}
+
+function mapSelectionEnd(original: number, edits: FollowEdit[]): number {
+  let deltaBefore = 0;
+  for (const edit of edits) {
+    const delta = edit.replacement.length - (edit.end - edit.start);
+    if (edit.end <= original) {
+      if (edit.start === edit.end && edit.start === original) break;
+      deltaBefore += delta;
+      if (edit.end === original) break;
+    } else if (edit.start < original) {
+      return Math.max(
+        0,
+        edit.start + deltaBefore + edit.replacement.length,
+      );
+    } else {
+      break;
+    }
+  }
+  return Math.max(0, original + deltaBefore);
+}
+
+function mapPointRight(original: number, edits: FollowEdit[]): number {
+  let deltaBefore = 0;
+  for (const edit of edits) {
+    const delta = edit.replacement.length - (edit.end - edit.start);
+    if (edit.end <= original) {
+      deltaBefore += delta;
+    } else if (edit.start < original) {
+      return Math.max(
+        0,
+        edit.start + deltaBefore + edit.replacement.length,
+      );
+    } else {
+      break;
+    }
+  }
+  return Math.max(0, original + deltaBefore);
+}
+
 export function createDemoBackend(): TeffBackend {
-  let idCounter = 100;
-  const nextId = () => makeUuid(++idCounter);
+  const nextId = createUuidv7Generator();
 
   const root = "/workspace/acme-docs";
 
@@ -486,6 +787,494 @@ export function createDemoBackend(): TeffBackend {
     }
   };
 
+  const fail = (code: string, message: string): never => {
+    throw { code, message };
+  };
+
+  const ensureMutableDiscussion = (discussion: DiscussionView): void => {
+    if (discussion.opaque_quarantined || discussion.health === "bad") {
+      fail("domain_refusal", "target discussion is corrupt or quarantined");
+    }
+  };
+
+  const findProposal = (
+    doc: DocumentView,
+    discussion: DiscussionView,
+    versionId: string,
+  ): ProposalView => {
+    const proposal = discussion.proposals.find(
+      (item) => item.version.id === versionId,
+    );
+    if (proposal !== undefined) {
+      if (proposal.version.thread !== discussion.id) {
+        fail("invalid_input", "proposal version belongs to another discussion");
+      }
+      return proposal;
+    }
+    for (const other of doc.discussions) {
+      if (
+        other.id !== discussion.id &&
+        other.proposals.some((item) => item.version.id === versionId)
+      ) {
+        fail("invalid_input", "proposal version belongs to another discussion");
+      }
+    }
+    return fail("invalid_input", "proposal version is not present in history");
+  };
+
+  const requirePendingCurrentProposal = (
+    discussion: DiscussionView,
+    proposal: ProposalView,
+    allowSuperseded = false,
+  ): void => {
+    if (proposal.verdict !== "pending") {
+      fail("invalid_input", "proposal version is no longer pending");
+    }
+    if (!allowSuperseded && proposal.superseded) {
+      fail("invalid_input", "proposal version is superseded");
+    }
+    if (
+      proposal.version.occurrence !== discussion.occurrence ||
+      proposal.version.anchor.byte_length !==
+        discussion.anchor.byte_length ||
+      proposal.version.anchor.expected_sha1 !==
+        discussion.anchor.expected_sha1
+    ) {
+      fail(
+        "invalid_input",
+        "proposal version target is stale for the current selection",
+      );
+    }
+  };
+
+  const proposalAuthor = (
+    discussion: DiscussionView,
+    versionId: string,
+  ): string | null => {
+    const propose = discussion.events.find(
+      (event) => event.kind === "propose" && event.version?.id === versionId,
+    );
+    return propose?.actor ?? null;
+  };
+
+  const collectAcceptedEffects = (
+    doc: DocumentView,
+    occurrence: string,
+  ): { effects: Map<string, Set<string>>; opposed: boolean } => {
+    const effects = new Map<string, Set<string>>();
+    let opposed = false;
+    for (const discussion of doc.discussions) {
+      for (const proposal of discussion.proposals) {
+        if (proposal.version.occurrence !== occurrence) continue;
+        if (proposal.verdict === "opposed") opposed = true;
+        if (proposal.verdict !== "accepted") continue;
+        const contributors =
+          effects.get(proposal.version.effect) ?? new Set<string>();
+        for (const contributor of proposal.accept_contributors) {
+          contributors.add(contributor);
+        }
+        effects.set(proposal.version.effect, contributors);
+      }
+    }
+    return { effects, opposed };
+  };
+
+  const appendDecisionEvent = (
+    discussion: DiscussionView,
+    actor: string,
+    proposal: ProposalView,
+    decision: "accept" | "reject" | "withdraw",
+    seenVersions: string[],
+  ): void => {
+    discussion.events.push({
+      id: nextId(),
+      kind: "decide",
+      actor,
+      text: null,
+      reason: null,
+      version: proposal.version,
+      decision,
+      seen_replies: [],
+      seen_versions: seenVersions,
+      attributes: [],
+    });
+    discussion.summary = renderDiscussionSummary(discussion);
+  };
+
+  const canResolveDiscussion = (
+    doc: DocumentView,
+    discussion: DiscussionView,
+  ): boolean => {
+    if (discussion.thread_status === "resolved") return false;
+    if (discussion.conflict !== null || discussion.opaque_quarantined) {
+      return false;
+    }
+    const accepted = collectAcceptedEffects(doc, discussion.occurrence);
+    if (accepted.opposed || accepted.effects.size > 1) return false;
+    return !discussion.proposals.some((proposal) => {
+      if (proposal.superseded) return false;
+      if (proposal.version.occurrence !== discussion.occurrence) return false;
+      if (proposal.verdict === "pending" || proposal.verdict === "opposed") {
+        return true;
+      }
+      return (
+        proposal.verdict === "accepted" &&
+        !proposalIsApplied(doc, discussion, proposal)
+      );
+    });
+  };
+
+  const autoResolveDiscussion = (
+    discussion: DiscussionView,
+    actor: string,
+  ): void => {
+    discussion.thread_status = "resolved";
+    discussion.unresolved = false;
+    const seenReplies = discussion.events
+      .filter((event) => event.kind === "reply")
+      .map((event) => event.id);
+    discussion.events.push({
+      id: nextId(),
+      kind: "resolve",
+      actor,
+      text: null,
+      reason: null,
+      version: null,
+      decision: null,
+      seen_replies: seenReplies,
+      seen_versions: [],
+      attributes: [],
+    });
+    discussion.summary = renderDiscussionSummary(discussion);
+  };
+
+  const applyAcceptedVersion = (
+    doc: DocumentView,
+    discussion: DiscussionView,
+    versionId: string,
+  ): ProposalView => {
+    const proposal = findProposal(doc, discussion, versionId);
+    if (proposal.verdict !== "accepted" || proposal.superseded) {
+      fail("invalid_input", "proposal version is not approved for application");
+    }
+    if (proposal.version.occurrence !== discussion.occurrence) {
+      fail(
+        "invalid_input",
+        "proposal version does not match the current occurrence",
+      );
+    }
+    ensureMutableDiscussion(discussion);
+    refreshDiscussionSync(doc);
+    if (proposalIsApplied(doc, discussion, proposal)) {
+      return proposal;
+    }
+    if (!discussion.synced || discussion.health !== "clean") {
+      fail("domain_refusal", "target is not synced or has a conflict");
+    }
+    const accepted = collectAcceptedEffects(doc, discussion.occurrence);
+    if (accepted.opposed) {
+      fail("domain_refusal", "opposed verdicts for this occurrence");
+    }
+    if (accepted.effects.size !== 1) {
+      fail("domain_refusal", "no unique accepted effect for this occurrence");
+    }
+    const [soleEffect] = accepted.effects.keys();
+    if (soleEffect !== proposal.version.effect) {
+      fail("domain_refusal", "no unique accepted effect for this occurrence");
+    }
+    const bytes = encodeUtf8(doc.body);
+    const start =
+      discussion.anchor.marker_endpoint - discussion.anchor.byte_length;
+    const end = discussion.anchor.marker_endpoint;
+    if (start < 0 || end > bytes.length || start > end) {
+      fail("domain_refusal", "target anchor is out of bounds");
+    }
+    for (const other of doc.discussions) {
+      if (other.id === discussion.id) continue;
+      if (
+        other.anchor.marker_endpoint > start &&
+        other.anchor.marker_endpoint < end
+      ) {
+        fail("domain_refusal", "apply target contains another discussion marker");
+      }
+    }
+    if (discussion.anchor.byte_length > 0) {
+      for (const other of doc.discussions) {
+        if (other.id === discussion.id || other.anchor.byte_length === 0) {
+          continue;
+        }
+        const otherEnd = other.anchor.marker_endpoint;
+        const otherStart = otherEnd - other.anchor.byte_length;
+        if (start < otherEnd && otherStart < end) {
+          fail("domain_refusal", "apply target overlaps another discussion");
+        }
+      }
+    }
+    const replacement = encodeUtf8(proposal.version.effect);
+    const fragment = bytes.slice(start, end);
+    if (!bytesEqual(fragment, replacement)) {
+      const nextBytes = new Uint8Array(
+        start + replacement.length + (bytes.length - end),
+      );
+      nextBytes.set(bytes.slice(0, start), 0);
+      nextBytes.set(replacement, start);
+      nextBytes.set(bytes.slice(end), start + replacement.length);
+      const delta = replacement.length - (end - start);
+      doc.body = decodeUtf8(nextBytes);
+      discussion.anchor = {
+        marker_endpoint: start + replacement.length,
+        byte_length: replacement.length,
+        expected_sha1: fakeHash(proposal.version.effect),
+      };
+      for (const other of doc.discussions) {
+        if (other.id === discussion.id) continue;
+        if (other.anchor.marker_endpoint >= end) {
+          other.anchor.marker_endpoint = Math.max(
+            0,
+            other.anchor.marker_endpoint + delta,
+          );
+        }
+      }
+      refreshDiscussionSync(doc);
+    }
+    return proposal;
+  };
+
+  const runReview = (
+    doc: DocumentView,
+    request: ReviewRequest,
+  ): DocumentView => {
+    if (request.actor.trim().length === 0) {
+      fail("invalid_input", "review requires a non-empty actor");
+    }
+    if (!Array.isArray(request.steps) || request.steps.length === 0) {
+      fail("invalid_input", "review requires at least one step");
+    }
+    const actor = request.actor;
+    const maybeResolve = new Set<string>();
+    const revised = new Set<string>();
+    for (const step of request.steps) {
+      switch (step.kind) {
+        case "accept": {
+          const discussion = requireDiscussion(doc, step.discussion_id);
+          ensureMutableDiscussion(discussion);
+          const proposal = findProposal(doc, discussion, step.version_id);
+          requirePendingCurrentProposal(discussion, proposal);
+          refreshDiscussionSync(doc);
+          if (!discussion.synced || discussion.health !== "clean") {
+            fail("domain_refusal", "target is not synced or has a conflict");
+          }
+          proposal.verdict = "accepted";
+          if (!proposal.accept_contributors.includes(actor)) {
+            proposal.accept_contributors.push(actor);
+          }
+          for (const other of discussion.proposals) {
+            if (other.version.id === proposal.version.id) continue;
+            if (
+              other.verdict === "pending" &&
+              !other.superseded &&
+              other.version.occurrence === proposal.version.occurrence &&
+              other.version.effect !== proposal.version.effect
+            ) {
+              other.superseded = true;
+            }
+          }
+          appendDecisionEvent(
+            discussion,
+            actor,
+            proposal,
+            "accept",
+            discussion.proposals
+              .filter((item) => item.version.id !== proposal.version.id)
+              .map((item) => item.version.id),
+          );
+          const hasPendingAlternative = discussion.proposals.some(
+            (other) =>
+              other.version.id !== proposal.version.id &&
+              !other.superseded &&
+              other.version.occurrence === discussion.occurrence &&
+              other.verdict === "pending",
+          );
+          if (!hasPendingAlternative) {
+            applyAcceptedVersion(doc, discussion, proposal.version.id);
+            maybeResolve.add(discussion.id);
+          }
+          break;
+        }
+        case "reject": {
+          const discussion = requireDiscussion(doc, step.discussion_id);
+          ensureMutableDiscussion(discussion);
+          const proposal = findProposal(doc, discussion, step.version_id);
+          requirePendingCurrentProposal(discussion, proposal, true);
+          proposal.verdict = "rejected";
+          proposal.rejected = true;
+          appendDecisionEvent(discussion, actor, proposal, "reject", []);
+          maybeResolve.add(discussion.id);
+          break;
+        }
+        case "withdraw": {
+          const discussion = requireDiscussion(doc, step.discussion_id);
+          ensureMutableDiscussion(discussion);
+          const proposal = findProposal(doc, discussion, step.version_id);
+          requirePendingCurrentProposal(discussion, proposal, true);
+          proposal.verdict = "withdrawn";
+          appendDecisionEvent(discussion, actor, proposal, "withdraw", []);
+          maybeResolve.add(discussion.id);
+          break;
+        }
+        case "apply": {
+          const discussion = requireDiscussion(doc, step.discussion_id);
+          applyAcceptedVersion(doc, discussion, step.version_id);
+          maybeResolve.add(discussion.id);
+          break;
+        }
+        case "revise": {
+          const discussion = requireDiscussion(doc, step.discussion_id);
+          ensureMutableDiscussion(discussion);
+          const proposal = findProposal(doc, discussion, step.version_id);
+          requirePendingCurrentProposal(discussion, proposal);
+          if (discussion.thread_status === "resolved") {
+            fail("invalid_input", "cannot revise a resolved discussion");
+          }
+          const author = proposalAuthor(discussion, proposal.version.id);
+          if (author === null || author !== actor) {
+            fail("invalid_input", "only the author can revise this proposal");
+          }
+          if (typeof step.replacement !== "string") {
+            fail("invalid_input", "revised replacement must be text");
+          }
+          refreshDiscussionSync(doc);
+          if (!discussion.synced || discussion.health !== "clean") {
+            fail("domain_refusal", "target is not synced or has a conflict");
+          }
+          proposal.verdict = "withdrawn";
+          appendDecisionEvent(discussion, actor, proposal, "withdraw", []);
+          const nextRevision =
+            Math.max(
+              0,
+              ...discussion.proposals.map((item) => item.version.revision),
+            ) + 1;
+          const version = {
+            id: nextId(),
+            thread: discussion.id,
+            revision: nextRevision,
+            occurrence: discussion.occurrence,
+            anchor: {
+              marker_endpoint: 0,
+              byte_length: discussion.anchor.byte_length,
+              expected_sha1: discussion.anchor.expected_sha1,
+            },
+            effect: step.replacement,
+          };
+          discussion.proposals.push({
+            version,
+            verdict: "pending",
+            superseded: false,
+            rejected: false,
+            accept_contributors: [],
+          });
+          discussion.events.push({
+            id: nextId(),
+            kind: "propose",
+            actor,
+            text: null,
+            reason: null,
+            version,
+            decision: null,
+            seen_replies: [],
+            seen_versions: [],
+            attributes: [],
+          });
+          discussion.summary = renderDiscussionSummary(discussion);
+          maybeResolve.delete(discussion.id);
+          revised.add(discussion.id);
+          break;
+        }
+        case "edit":
+        case "delete":
+        case "react":
+        case "assign": {
+          const discussion = requireDiscussion(doc, step.discussion_id);
+          ensureMutableDiscussion(discussion);
+          const target = discussion.events.find(
+            (event) => event.id === step.event_id,
+          );
+          if (target === undefined) {
+            throw { code: "invalid_input", message: "message event not found" };
+          }
+          if (!isBaseMessageEvent(target)) {
+            throw {
+              code: "invalid_input",
+              message: "target event is not a comment or reply",
+            };
+          }
+          const projected = projectMessageState(discussion.events).get(
+            target.id,
+          );
+          if (projected?.deleted) {
+            fail("invalid_input", "message has been deleted");
+          }
+          let value: string;
+          if (step.kind === "edit") {
+            if (target.actor !== actor) {
+              fail("invalid_input", "only the author can edit this message");
+            }
+            if (typeof step.value !== "string" || step.value.trim().length === 0) {
+              fail("invalid_input", "edited message must not be empty");
+            }
+            value = step.value;
+          } else if (step.kind === "delete") {
+            if (target.actor !== actor) {
+              fail("invalid_input", "only the author can delete this message");
+            }
+            value = "";
+          } else if (step.kind === "react") {
+            if (typeof step.value !== "string" || step.value.trim().length === 0) {
+              fail("invalid_input", "reaction must not be empty");
+            }
+            value = step.value;
+          } else {
+            if (typeof step.value !== "string") {
+              fail("invalid_input", "assignee must be text");
+            }
+            value = step.value.trim().length === 0 ? "" : step.value;
+          }
+          discussion.events.push({
+            id: nextId(),
+            kind: "comment",
+            actor,
+            text: null,
+            reason: null,
+            version: null,
+            decision: null,
+            seen_replies: [],
+            seen_versions: [],
+            attributes: [
+              { name: "action", value: step.kind },
+              { name: "message_id", value: target.id },
+              { name: "value", value },
+            ],
+          });
+          discussion.summary = renderDiscussionSummary(discussion);
+          break;
+        }
+      }
+    }
+    for (const discussionId of maybeResolve) {
+      if (revised.has(discussionId)) continue;
+      const discussion = doc.discussions.find(
+        (item) => item.id === discussionId,
+      );
+      if (
+        discussion !== undefined &&
+        canResolveDiscussion(doc, discussion)
+      ) {
+        autoResolveDiscussion(discussion, actor);
+      }
+    }
+    return doc;
+  };
+
   return {
     openDocument: async (path) => getDoc(path),
     reloadDocument: async (path) => getDoc(path),
@@ -501,12 +1290,6 @@ export function createDemoBackend(): TeffBackend {
         };
       }
       validateBodyRange(doc.body, request.start, request.end);
-      if (request.end === request.start) {
-        throw {
-          code: "invalid_input",
-          message: "comment range must not be empty",
-        };
-      }
       const id = nextId();
       const occ = nextId();
       const fragment = decodeUtf8(
@@ -549,6 +1332,8 @@ export function createDemoBackend(): TeffBackend {
         conflict: null,
         opaque_quarantined: false,
       });
+      const created = doc.discussions[doc.discussions.length - 1]!;
+      created.summary = renderDiscussionSummary(created);
       return saveDoc(doc);
     },
     reply: async (path, expected, request) => {
@@ -572,16 +1357,16 @@ export function createDemoBackend(): TeffBackend {
         seen_versions: [],
         attributes: [],
       });
-      d.summary = `Reply by ${request.actor}: ${request.body}`;
+      d.summary = renderDiscussionSummary(d);
       return saveDoc(doc);
     },
     reopen: async (path, expected, request) => {
       const doc = getDoc(path, expected);
       const d = requireDiscussion(doc, request.discussion_id);
-      if (request.actor.trim().length === 0 || request.body.trim().length === 0) {
+      if (request.actor.trim().length === 0) {
         throw {
           code: "invalid_input",
-          message: "reopen requires non-empty actor and body",
+          message: "reopen requires a non-empty actor",
         };
       }
       d.thread_status = "reopened";
@@ -598,6 +1383,7 @@ export function createDemoBackend(): TeffBackend {
         seen_versions: [],
         attributes: [],
       });
+      d.summary = renderDiscussionSummary(d);
       return saveDoc(doc);
     },
     resolve: async (path, expected, request) => {
@@ -623,6 +1409,7 @@ export function createDemoBackend(): TeffBackend {
         seen_versions: [],
         attributes: [],
       });
+      d.summary = renderDiscussionSummary(d);
       return saveDoc(doc);
     },
     suggest: async (path, expected, request) => {
@@ -666,6 +1453,7 @@ export function createDemoBackend(): TeffBackend {
         seen_versions: [],
         attributes: [],
       });
+      d.summary = renderDiscussionSummary(d);
       return saveDoc(doc);
     },
     addSuggestion: async (path, expected, request) => {
@@ -755,6 +1543,8 @@ export function createDemoBackend(): TeffBackend {
         conflict: null,
         opaque_quarantined: false,
       });
+      const created = doc.discussions[doc.discussions.length - 1]!;
+      created.summary = renderDiscussionSummary(created);
       return saveDoc(doc);
     },
     reattach: async (path, expected, request) => {
@@ -801,6 +1591,7 @@ export function createDemoBackend(): TeffBackend {
         seen_versions: [],
         attributes: [],
       });
+      d.summary = renderDiscussionSummary(d);
       return saveDoc(doc);
     },
     decide: async (path, expected, request) => {
@@ -861,7 +1652,18 @@ export function createDemoBackend(): TeffBackend {
         seen_versions: request.seen_versions,
         attributes: [],
       });
+      d.summary = renderDiscussionSummary(d);
       return saveDoc(doc);
+    },
+    review: async (path, expected, request) => {
+      const doc = getDoc(path, expected);
+      const updated = runReview(doc, request);
+      if (request.preview === true) {
+        return structuredClone(
+          buildView(updated.path, updated.body, updated.discussions),
+        );
+      }
+      return saveDoc(updated);
     },
     applyAccepted: async (path, expected, request) => {
       const doc = getDoc(path, expected);
@@ -961,29 +1763,54 @@ export function createDemoBackend(): TeffBackend {
       }
       chunks.push(bytes.slice(cursor));
       const nextBytes = concatBytes(chunks);
-      const adjustEndpoint = (original: number): number => {
-        let deltaBefore = 0;
-        for (const edit of ordered) {
-          const editDelta =
-            edit.replacement.length - (edit.end - edit.start);
-          if (edit.end <= original) {
-            deltaBefore += editDelta;
-          } else if (edit.start < original && original < edit.end) {
-            return Math.max(
-              0,
-              edit.start + deltaBefore + edit.replacement.length,
-            );
-          } else if (edit.start >= original) {
-            break;
-          }
-        }
-        return Math.max(0, original + deltaBefore);
-      };
+      refreshDiscussionSync(doc);
+      const ordinaryCommentAnchors = new Map<string, boolean>();
       for (const discussion of doc.discussions) {
-        discussion.anchor = {
-          ...discussion.anchor,
-          marker_endpoint: adjustEndpoint(discussion.anchor.marker_endpoint),
-        };
+        ordinaryCommentAnchors.set(
+          discussion.id,
+          isOrdinaryCommentAnchor(discussion),
+        );
+      }
+      for (const discussion of doc.discussions) {
+        if (ordinaryCommentAnchors.get(discussion.id) === true) {
+          const originalEnd = Math.max(0, discussion.anchor.marker_endpoint);
+          const originalStart = Math.max(
+            0,
+            originalEnd - discussion.anchor.byte_length,
+          );
+          let start: number;
+          let end: number;
+          if (originalStart === originalEnd) {
+            const point = Math.max(
+              0,
+              Math.min(nextBytes.length, mapPointRight(originalEnd, ordered)),
+            );
+            start = point;
+            end = point;
+          } else {
+            const mapped = followCommentAnchorRange(
+              originalStart,
+              originalEnd,
+              ordered,
+            );
+            start = Math.max(0, Math.min(nextBytes.length, mapped.start));
+            end = Math.max(start, Math.min(nextBytes.length, mapped.end));
+          }
+          const fragment = decodeUtf8(nextBytes.slice(start, end));
+          discussion.anchor = {
+            marker_endpoint: end,
+            byte_length: end - start,
+            expected_sha1: fakeHash(fragment),
+          };
+        } else {
+          discussion.anchor = {
+            ...discussion.anchor,
+            marker_endpoint: mapSelectionEnd(
+              discussion.anchor.marker_endpoint,
+              ordered,
+            ),
+          };
+        }
       }
       doc.body = decodeUtf8(nextBytes);
       refreshDiscussionSync(doc);

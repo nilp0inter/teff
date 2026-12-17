@@ -168,6 +168,24 @@
         </section>
       {/if}
 
+      {#each view.discussions as thread (thread.id)}
+        <details class="drawer-section">
+          <summary>{thread.summary || "Discussion"} ({shortId(thread.id, 8)})</summary>
+          <div class="meta-table">
+            <span>Discussion</span><code>{thread.id}</code>
+            <span>Occurrence</span><code>{thread.occurrence}</code>
+            <span>Byte range</span><code>{thread.anchor.marker_endpoint - thread.anchor.byte_length}..{thread.anchor.marker_endpoint}</code>
+            <span>Fragment SHA-1</span><code>{thread.anchor.expected_sha1}</code>
+            <span>Merkle root</span><code>{thread.root ?? "Unavailable"}</code>
+          </div>
+          <ul class="diag-list">
+            {#each thread.events as event (event.id)}
+              <li><code>{event.id}</code> {event.kind} {event.actor ?? ""} {event.decision ?? ""}</li>
+            {/each}
+          </ul>
+        </details>
+      {/each}
+
       {#if view.conflicts.length > 0}
         <section class="drawer-section">
           <h3>Acceptance Conflicts</h3>

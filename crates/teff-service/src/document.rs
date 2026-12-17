@@ -16,10 +16,11 @@ use teff_format::{
 use crate::error::ServiceError;
 use crate::types::{
     AddCommentRequest, AddSuggestionRequest, AnchorView, ApplyAcceptedRequest, AttributeView,
-    ConflictEffectView, ConflictView, DecideRequest, DiagnosticView, DirectEditRequest,
-    DiscussionSummaryView, DiscussionView, DocumentView, EventView, ProposalVersionView,
-    ProposalView, QuarantineSpanView, QuarantineView, ReattachRequest, ReopenRequest, ReplyRequest,
-    ResolveRequest, SpanView, SuggestRequest,
+    BodyEdit, ConflictEffectView, ConflictView, DecideRequest, DecisionChoice, DiagnosticView,
+    DirectEditRequest, DiscussionSummaryView, DiscussionView, DocumentView, EventView,
+    ProposalVersionView, ProposalView, QuarantineSpanView, QuarantineView, ReattachRequest,
+    ReopenRequest, ReplyRequest, ResolveRequest, ReviewRequest, ReviewStep, SpanView,
+    SuggestRequest,
 };
 
 const UNKNOWN_ACTOR: &str = "unknown";
@@ -980,6 +981,725 @@ impl LoadedDocument {
         Ok(new_raw)
     }
 
+    pub(crate) fn prepare_review(&self, request: &ReviewRequest) -> Result<Vec<u8>, ServiceError> {
+        if request.actor.trim().is_empty() {
+            return Err(ServiceError::InvalidInput(
+                "review requires a non-empty actor".to_owned(),
+            ));
+        }
+        let Some(first) = request.steps.first() else {
+            return Err(ServiceError::InvalidInput(
+                "at least one review step is required".to_owned(),
+            ));
+        };
+        let actor = request.actor.as_str();
+        let mut bytes = self.apply_review_step_with_followup(actor, first)?;
+        for step in &request.steps[1..] {
+            let loaded = LoadedDocument::load(bytes)?;
+            bytes = loaded.apply_review_step_with_followup(actor, step)?;
+        }
+        Ok(bytes)
+    }
+
+    fn apply_review_step_with_followup(
+        &self,
+        actor: &str,
+        step: &ReviewStep,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let (bytes, resolve_thread) = self.apply_review_step(actor, step)?;
+        let Some(discussion_id) = resolve_thread else {
+            return Ok(bytes);
+        };
+        let loaded = LoadedDocument::load(bytes)?;
+        if loaded.should_auto_resolve(discussion_id) {
+            let request = ResolveRequest {
+                actor: actor.to_owned(),
+                discussion_id: discussion_id.to_string(),
+            };
+            return loaded.prepare_resolve(&request);
+        }
+        Ok(loaded.raw)
+    }
+
+    fn apply_review_step(
+        &self,
+        actor: &str,
+        step: &ReviewStep,
+    ) -> Result<(Vec<u8>, Option<DiscussionId>), ServiceError> {
+        self.ensure_not_ambiguous()?;
+        match step {
+            ReviewStep::Accept {
+                discussion_id,
+                version_id,
+            } => {
+                let (id, version, record) =
+                    self.review_proposal_target(discussion_id, version_id)?;
+                self.ensure_pending_proposal_current(&version, &record, false)?;
+                let seen_versions = self
+                    .history
+                    .proposed_versions()
+                    .into_iter()
+                    .filter(|other| other.thread == id && other.id != version.id)
+                    .map(|other| other.id.to_string())
+                    .collect::<Vec<_>>();
+                let accepted = self.prepare_decide(&DecideRequest {
+                    actor: actor.to_owned(),
+                    discussion_id: discussion_id.clone(),
+                    version_id: version_id.clone(),
+                    decision: DecisionChoice::Accept,
+                    seen_versions,
+                })?;
+                let after_accept = LoadedDocument::load(accepted)?;
+                let applied =
+                    after_accept.apply_review_approved_proposal(discussion_id, version_id)?;
+                Ok((applied, Some(id)))
+            }
+            ReviewStep::Reject {
+                discussion_id,
+                version_id,
+            } => {
+                let (id, version, record) =
+                    self.review_proposal_target(discussion_id, version_id)?;
+                self.ensure_pending_proposal_current(&version, &record, true)?;
+                let bytes = self.prepare_decide(&DecideRequest {
+                    actor: actor.to_owned(),
+                    discussion_id: discussion_id.clone(),
+                    version_id: version_id.clone(),
+                    decision: DecisionChoice::Reject,
+                    seen_versions: Vec::new(),
+                })?;
+                Ok((bytes, Some(id)))
+            }
+            ReviewStep::Withdraw {
+                discussion_id,
+                version_id,
+            } => {
+                let (id, version, record) =
+                    self.review_proposal_target(discussion_id, version_id)?;
+                self.ensure_pending_proposal_current(&version, &record, true)?;
+                let bytes = self.prepare_decide(&DecideRequest {
+                    actor: actor.to_owned(),
+                    discussion_id: discussion_id.clone(),
+                    version_id: version_id.clone(),
+                    decision: DecisionChoice::Withdraw,
+                    seen_versions: Vec::new(),
+                })?;
+                Ok((bytes, Some(id)))
+            }
+            ReviewStep::Apply {
+                discussion_id,
+                version_id,
+            } => {
+                let (id, _, _) = self.review_proposal_target(discussion_id, version_id)?;
+                let bytes = self.apply_review_approved_proposal(discussion_id, version_id)?;
+                Ok((bytes, Some(id)))
+            }
+            ReviewStep::Revise {
+                discussion_id,
+                version_id,
+                replacement,
+            } => {
+                let bytes =
+                    self.prepare_review_revise(discussion_id, version_id, replacement, actor)?;
+                Ok((bytes, None))
+            }
+            ReviewStep::Edit {
+                discussion_id,
+                event_id,
+                value,
+            } => {
+                let bytes =
+                    self.prepare_message_action(actor, discussion_id, event_id, "edit", value)?;
+                Ok((bytes, None))
+            }
+            ReviewStep::Delete {
+                discussion_id,
+                event_id,
+                ..
+            } => {
+                let bytes =
+                    self.prepare_message_action(actor, discussion_id, event_id, "delete", "")?;
+                Ok((bytes, None))
+            }
+            ReviewStep::React {
+                discussion_id,
+                event_id,
+                value,
+            } => {
+                let bytes =
+                    self.prepare_message_action(actor, discussion_id, event_id, "react", value)?;
+                Ok((bytes, None))
+            }
+            ReviewStep::Assign {
+                discussion_id,
+                event_id,
+                value,
+            } => {
+                let bytes =
+                    self.prepare_message_action(actor, discussion_id, event_id, "assign", value)?;
+                Ok((bytes, None))
+            }
+        }
+    }
+
+    fn review_proposal_target(
+        &self,
+        discussion_id: &str,
+        version_id: &str,
+    ) -> Result<(DiscussionId, ProposalVersion, DiscussionRecord), ServiceError> {
+        self.ensure_not_ambiguous()?;
+        let id = parse_discussion_id(discussion_id)?;
+        let _ = self.require_parsed_discussion(discussion_id)?;
+        let record = self
+            .state
+            .doc
+            .records()
+            .and_then(|records| records.iter().find(|record| record.id == id))
+            .cloned()
+            .ok_or_else(|| ServiceError::InvalidInput("discussion not found".to_owned()))?;
+        if !record.is_intact() {
+            return Err(ServiceError::Domain(teff_core::DomainError::Refused(
+                teff_core::RefusalReason::CorruptTarget { discussion: id },
+            )));
+        }
+        let version_id = VersionId::parse(version_id)
+            .map_err(|_| ServiceError::InvalidInput("invalid proposal version id".to_owned()))?;
+        let version = self
+            .history
+            .proposed_versions()
+            .into_iter()
+            .find(|version| version.id == version_id)
+            .ok_or_else(|| {
+                ServiceError::InvalidInput("proposal version is not present in history".to_owned())
+            })?;
+        if version.thread != id {
+            return Err(ServiceError::InvalidInput(
+                "proposal version belongs to another discussion".to_owned(),
+            ));
+        }
+        Ok((id, version, record))
+    }
+
+    fn ensure_proposal_current(
+        &self,
+        version: &ProposalVersion,
+        record: &DiscussionRecord,
+    ) -> Result<(), ServiceError> {
+        if version.occurrence != record.occurrence
+            || version.anchor.byte_length != record.anchor.byte_length
+            || version.anchor.expected_sha1 != record.anchor.expected_sha1
+        {
+            return Err(ServiceError::InvalidInput(
+                "proposal version target is stale for the current selection".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_pending_proposal_current(
+        &self,
+        version: &ProposalVersion,
+        record: &DiscussionRecord,
+        allow_superseded: bool,
+    ) -> Result<(), ServiceError> {
+        if self.history.proposal_verdict(version) != ProposalVerdict::Pending {
+            return Err(ServiceError::InvalidInput(
+                "proposal version is not pending".to_owned(),
+            ));
+        }
+        if !allow_superseded && self.history.is_superseded(version) {
+            return Err(ServiceError::InvalidInput(
+                "proposal version is superseded".to_owned(),
+            ));
+        }
+        self.ensure_proposal_current(version, record)
+    }
+
+    fn proposal_effect_applied(
+        &self,
+        record: &DiscussionRecord,
+        version: &ProposalVersion,
+    ) -> bool {
+        let Some(body) = self.state.doc.body() else {
+            return false;
+        };
+        if !record.is_synced(body) || record.anchor.byte_length != version.effect.as_bytes().len() {
+            return false;
+        }
+        record
+            .anchor
+            .selected(body)
+            .map(|selected| selected == version.effect.as_bytes())
+            .unwrap_or(false)
+    }
+
+    fn apply_review_approved_proposal(
+        &self,
+        discussion_id: &str,
+        version_id: &str,
+    ) -> Result<Vec<u8>, ServiceError> {
+        self.ensure_not_ambiguous()?;
+        let (id, version, record) = self.review_proposal_target(discussion_id, version_id)?;
+        if self.history.proposal_verdict(&version) != ProposalVerdict::Decided(DecisionKind::Accept)
+        {
+            return Err(ServiceError::InvalidInput(
+                "proposal version is not accepted".to_owned(),
+            ));
+        }
+        if version.occurrence != record.occurrence {
+            return Err(ServiceError::InvalidInput(
+                "proposal version target is stale for the current selection".to_owned(),
+            ));
+        }
+        if self.proposal_effect_applied(&record, &version) {
+            return Ok(self.raw.clone());
+        }
+        self.ensure_proposal_current(&version, &record)?;
+        self.prepare_apply_accepted(&ApplyAcceptedRequest {
+            discussion_id: id.to_string(),
+        })
+    }
+
+    fn should_auto_resolve(&self, discussion_id: DiscussionId) -> bool {
+        let Some(record) = self
+            .state
+            .doc
+            .records()
+            .and_then(|records| records.iter().find(|record| record.id == discussion_id))
+        else {
+            return false;
+        };
+        if !record.is_intact()
+            || self.history.thread_status(discussion_id) == ThreadStatus::Resolved
+        {
+            return false;
+        }
+        if self.history.conflict(record.occurrence).is_some()
+            || self
+                .history
+                .find_opposed_verdict_in_occurrence(record.occurrence)
+                .is_some()
+        {
+            return false;
+        }
+        for version in self.history.proposed_versions() {
+            if version.thread != discussion_id {
+                continue;
+            }
+            match self.history.proposal_verdict(&version) {
+                ProposalVerdict::Pending => {
+                    if version.occurrence == record.occurrence
+                        && !self.history.is_superseded(&version)
+                    {
+                        return false;
+                    }
+                }
+                ProposalVerdict::Decided(DecisionKind::Accept) => {
+                    if !self.proposal_effect_applied(record, &version) {
+                        return false;
+                    }
+                }
+                ProposalVerdict::Decided(DecisionKind::Reject | DecisionKind::Withdraw) => {}
+                ProposalVerdict::Opposed(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn prepare_review_revise(
+        &self,
+        discussion_id: &str,
+        version_id: &str,
+        replacement: &str,
+        actor: &str,
+    ) -> Result<Vec<u8>, ServiceError> {
+        self.ensure_not_ambiguous()?;
+        let (id, version, record) = self.review_proposal_target(discussion_id, version_id)?;
+        self.ensure_pending_proposal_current(&version, &record, false)?;
+        if self.history.thread_status(id) == ThreadStatus::Resolved {
+            return Err(ServiceError::InvalidInput(
+                "cannot revise a resolved discussion".to_owned(),
+            ));
+        }
+        let pd = self.require_parsed_discussion(discussion_id)?.clone();
+        let body = self.state.doc.body().cloned().unwrap_or_default();
+        if !record.is_synced(&body) {
+            return Err(ServiceError::Domain(teff_core::DomainError::Refused(
+                teff_core::RefusalReason::DesynchronizedTarget { discussion: id },
+            )));
+        }
+        let proposer = pd
+            .events
+            .iter()
+            .find(|event| {
+                attr(event, "kind") == Some("propose")
+                    && event
+                        .proposal_fields()
+                        .ok()
+                        .flatten()
+                        .map(|fields| fields.version == version.id.to_string())
+                        .unwrap_or(false)
+            })
+            .and_then(|event| attr(event, "actor"));
+        if proposer != Some(actor) {
+            return Err(ServiceError::InvalidInput(
+                "only the proposal author can revise this proposal".to_owned(),
+            ));
+        }
+        let new_version_id = VersionId::new_v7();
+        let withdraw_event_id = EventId::new_v7();
+        let propose_event_id = EventId::new_v7();
+        let withdraw_event = make_event_with_id(
+            withdraw_event_id,
+            "decide",
+            vec![
+                ("actor".to_owned(), actor.to_owned()),
+                ("target_version".to_owned(), version.id.to_string()),
+                ("decision".to_owned(), "withdraw".to_owned()),
+            ],
+        )?;
+        let new_version = ProposalVersion {
+            id: new_version_id,
+            thread: id,
+            revision: self.state.revision,
+            occurrence: record.occurrence,
+            anchor: Anchor::new(0, record.anchor.byte_length, record.anchor.expected_sha1),
+            effect: Effect::new(replacement.as_bytes().to_vec()),
+        };
+        let propose_event = make_event_with_id(
+            propose_event_id,
+            "propose",
+            vec![
+                ("version".to_owned(), new_version_id.to_string()),
+                (
+                    "revision".to_owned(),
+                    self.state.revision.value().to_string(),
+                ),
+                ("bytes".to_owned(), record.anchor.byte_length.to_string()),
+                ("sha1".to_owned(), record.anchor.expected_sha1.to_hex()),
+                ("replacement".to_owned(), replacement.to_owned()),
+                ("occurrence".to_owned(), record.occurrence.to_string()),
+                ("actor".to_owned(), actor.to_owned()),
+            ],
+        )?;
+        let mut events = append_event(&pd.events, withdraw_event);
+        events = append_event(&events, propose_event);
+        let summary = summary_for_events(&events);
+        let format_discussion = FormatDiscussion::new(
+            pd.id.clone(),
+            pd.occurrence.clone(),
+            summary,
+            record.anchor.clone(),
+            events,
+        )?;
+        let mut new_history = self.history.clone();
+        new_history.insert(SubmittedEvent::decide(
+            withdraw_event_id,
+            teff_core::ActorId::new(actor.to_owned()),
+            version,
+            DecisionKind::Withdraw,
+            BTreeSet::new(),
+        ))?;
+        new_history.insert(SubmittedEvent::propose(
+            propose_event_id,
+            teff_core::ActorId::new(actor.to_owned()),
+            new_version,
+            "",
+        ))?;
+        let core_record = record_from_discussion(
+            &format_discussion,
+            new_history.thread_status(id) != ThreadStatus::Resolved,
+        )?;
+        let _ = self.state.edit_record(self.state.revision, core_record)?;
+        self.splice_definition(&pd.definition_span, &format_discussion)
+    }
+
+    fn prepare_message_action(
+        &self,
+        actor: &str,
+        discussion_id: &str,
+        event_id: &str,
+        action: &str,
+        value: &str,
+    ) -> Result<Vec<u8>, ServiceError> {
+        self.ensure_not_ambiguous()?;
+        let id = parse_discussion_id(discussion_id)?;
+        let pd = self.require_parsed_discussion(discussion_id)?.clone();
+        let record = self
+            .state
+            .doc
+            .records()
+            .and_then(|records| records.iter().find(|record| record.id == id))
+            .cloned()
+            .ok_or_else(|| ServiceError::InvalidInput("discussion not found".to_owned()))?;
+        if !record.is_intact() {
+            return Err(ServiceError::Domain(teff_core::DomainError::Refused(
+                teff_core::RefusalReason::CorruptTarget { discussion: id },
+            )));
+        }
+        let target_id = EventId::parse(event_id)
+            .map_err(|_| ServiceError::InvalidInput("invalid message event id".to_owned()))?;
+        let target_key = target_id.to_string();
+        let target = pd
+            .events
+            .iter()
+            .find(|event| event.id().ok() == Some(target_key.as_str()))
+            .ok_or_else(|| {
+                ServiceError::InvalidInput(
+                    "message event is not part of this discussion".to_owned(),
+                )
+            })?;
+        let target_kind = attr(target, "kind").unwrap_or("");
+        if is_message_action_event(target) || (target_kind != "comment" && target_kind != "reply") {
+            return Err(ServiceError::InvalidInput(
+                "message actions require a base comment or reply event".to_owned(),
+            ));
+        }
+        let deleted = pd.events.iter().any(|event| {
+            is_message_action_event(event)
+                && attr(event, "action") == Some("delete")
+                && attr(event, "message_id") == Some(target_key.as_str())
+        });
+        if deleted {
+            return Err(ServiceError::InvalidInput(
+                "the target message is deleted".to_owned(),
+            ));
+        }
+        let stored_value = match action {
+            "edit" => {
+                if value.trim().is_empty() {
+                    return Err(ServiceError::InvalidInput(
+                        "edited message text must not be empty".to_owned(),
+                    ));
+                }
+                if attr(target, "actor") != Some(actor) {
+                    return Err(ServiceError::InvalidInput(
+                        "only the message author can edit this message".to_owned(),
+                    ));
+                }
+                value.to_owned()
+            }
+            "delete" => {
+                if attr(target, "actor") != Some(actor) {
+                    return Err(ServiceError::InvalidInput(
+                        "only the message author can delete this message".to_owned(),
+                    ));
+                }
+                String::new()
+            }
+            "react" => {
+                if value.trim().is_empty() {
+                    return Err(ServiceError::InvalidInput(
+                        "reaction name must not be empty".to_owned(),
+                    ));
+                }
+                value.to_owned()
+            }
+            "assign" => {
+                if value.trim().is_empty() {
+                    String::new()
+                } else {
+                    value.to_owned()
+                }
+            }
+            _ => {
+                return Err(ServiceError::InvalidInput(
+                    "unknown message action".to_owned(),
+                ));
+            }
+        };
+        let action_event = make_event_with_id(
+            EventId::new_v7(),
+            "activity",
+            vec![
+                ("actor".to_owned(), actor.to_owned()),
+                ("action".to_owned(), action.to_owned()),
+                ("message_id".to_owned(), target_key),
+                ("value".to_owned(), stored_value),
+            ],
+        )?;
+        let events = append_event(&pd.events, action_event);
+        let summary = summary_for_events(&events);
+        let format_discussion = FormatDiscussion::new(
+            pd.id.clone(),
+            pd.occurrence.clone(),
+            summary,
+            record.anchor.clone(),
+            events,
+        )?;
+        let core_record = record_from_discussion(
+            &format_discussion,
+            self.history.thread_status(id) != ThreadStatus::Resolved,
+        )?;
+        let _ = self.state.edit_record(self.state.revision, core_record)?;
+        self.splice_definition(&pd.definition_span, &format_discussion)
+    }
+
+    pub(crate) fn prepare_desktop_direct_edit(
+        &self,
+        request: &DirectEditRequest,
+    ) -> Result<Vec<u8>, ServiceError> {
+        if self.is_ambiguous() {
+            return Err(ServiceError::Domain(teff_core::DomainError::Refused(
+                teff_core::RefusalReason::AmbiguousDocument,
+            )));
+        }
+        if request.edits.is_empty() {
+            return Err(ServiceError::InvalidInput(
+                "at least one body edit is required".to_owned(),
+            ));
+        }
+        let full_body = self.format.body().to_vec();
+        let prefix_len = body_prefix_len(&self.format, &self.raw);
+        let body = full_body[..prefix_len].to_vec();
+        let mut ordered = request.edits.clone();
+        ordered.sort_by_key(|edit| (edit.start, edit.end));
+        let mut previous_end = 0usize;
+        let body_obj = teff_core::Body::new(body.clone());
+        for edit in &ordered {
+            if edit.start > edit.end || edit.end > body.len() {
+                return Err(ServiceError::InvalidInput(
+                    "body edit range is outside the body".to_owned(),
+                ));
+            }
+            if edit.start < previous_end {
+                return Err(ServiceError::InvalidInput(
+                    "body edit ranges must be ordered and non-overlapping".to_owned(),
+                ));
+            }
+            if !body_obj.is_utf8_boundary(edit.start) || !body_obj.is_utf8_boundary(edit.end) {
+                return Err(ServiceError::InvalidInput(
+                    "body edit range must use UTF-8 boundaries".to_owned(),
+                ));
+            }
+            self.ensure_body_range_not_quarantined(edit.start, edit.end)?;
+            previous_end = edit.end;
+        }
+        let mut new_body = Vec::with_capacity(body.len());
+        let mut cursor = 0usize;
+        for edit in &ordered {
+            new_body.extend_from_slice(&body[cursor..edit.start]);
+            new_body.extend_from_slice(&edit.replacement);
+            cursor = edit.end;
+        }
+        new_body.extend_from_slice(&body[cursor..]);
+        if std::str::from_utf8(&new_body).is_err() {
+            return Err(ServiceError::InvalidInput(
+                "body edit replacement must preserve valid UTF-8".to_owned(),
+            ));
+        }
+        let old_body = teff_core::Body::new(body);
+        let new_body_obj = teff_core::Body::new(new_body.clone());
+        let proposed_versions = self.history.proposed_versions();
+        let records = self.state.doc.records().unwrap_or(&[]).to_vec();
+        let mut marker_offsets = BTreeMap::<String, usize>::new();
+        let mut definition_updates = Vec::<(Range<usize>, FormatDiscussion)>::new();
+        for marker in self.format.markers() {
+            let original = marker.body_offset;
+            let mut new_offset = map_selection_end(original, &ordered);
+            if let Some(record) = records
+                .iter()
+                .find(|record| record.id.to_string() == marker.id)
+                && let Some(pd) = self.format.discussion(&marker.id)
+            {
+                let blocking_proposals = proposed_versions.iter().any(|version| {
+                    version.thread == record.id
+                        && matches!(
+                            self.history.proposal_verdict(version),
+                            ProposalVerdict::Pending
+                                | ProposalVerdict::Opposed(_)
+                                | ProposalVerdict::Decided(DecisionKind::Accept)
+                        )
+                });
+                let movable =
+                    record.is_intact() && record.is_synced(&old_body) && !blocking_proposals;
+                if movable && let Ok(old_start) = record.anchor.selection_start(&old_body) {
+                    let old_end = record.anchor.marker_endpoint;
+                    let (new_start, new_end) = if old_start == old_end {
+                        let point = map_point_right(old_start, &ordered);
+                        (point, point)
+                    } else {
+                        (
+                            map_selection_start(old_start, &ordered),
+                            map_selection_end(old_end, &ordered),
+                        )
+                    };
+                    if new_start <= new_end
+                        && new_end <= new_body.len()
+                        && new_body_obj.is_utf8_boundary(new_start)
+                        && new_body_obj.is_utf8_boundary(new_end)
+                    {
+                        let new_anchor =
+                            Anchor::for_fragment(new_end, &new_body[new_start..new_end]);
+                        new_offset = new_end;
+                        if new_anchor.byte_length != record.anchor.byte_length
+                            || new_anchor.expected_sha1 != record.anchor.expected_sha1
+                        {
+                            self.ensure_span_not_quarantined(&pd.definition_span)?;
+                            let updated = FormatDiscussion::new(
+                                pd.id.clone(),
+                                pd.occurrence.clone(),
+                                pd.summary.clone(),
+                                new_anchor,
+                                pd.events.clone(),
+                            )?;
+                            definition_updates.push((pd.definition_span.clone(), updated));
+                        }
+                    }
+                }
+            }
+            marker_offsets.insert(marker.id.clone(), new_offset);
+        }
+        let markers = self
+            .format
+            .markers()
+            .iter()
+            .map(|marker| {
+                (
+                    marker.id.clone(),
+                    marker_offsets
+                        .get(&marker.id)
+                        .copied()
+                        .unwrap_or(marker.body_offset),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut new_raw = reconstruct_raw_body(&new_body, &markers)?;
+        let footer_start = find_footer_start(&self.raw);
+        let mut footer = self.raw[footer_start..].to_vec();
+        if !definition_updates.is_empty() {
+            let mut replacements = Vec::with_capacity(definition_updates.len());
+            for (span, updated) in definition_updates {
+                if span.start < footer_start || span.end > self.raw.len() || span.start > span.end {
+                    return Err(ServiceError::Validation(
+                        "definition span is outside the document footer".to_owned(),
+                    ));
+                }
+                let mut block = definition_block(&updated)?;
+                block.push_str(trailing_line_ending(&self.raw[span.clone()]));
+                replacements.push((
+                    span.start - footer_start,
+                    span.end - footer_start,
+                    block.into_bytes(),
+                ));
+            }
+            replacements.sort_by_key(|left| std::cmp::Reverse(left.0));
+            let mut previous_start = usize::MAX;
+            for (start, end, block) in replacements {
+                if end > footer.len() || start > end || end > previous_start {
+                    return Err(ServiceError::Validation(
+                        "definition update spans overlap".to_owned(),
+                    ));
+                }
+                footer.splice(start..end, block);
+                previous_start = start;
+            }
+        }
+        new_raw.extend_from_slice(&footer);
+        self.validate_transition(&new_raw)?;
+        Ok(new_raw)
+    }
+
     pub(crate) fn prepare_direct_edit(
         &self,
         request: &DirectEditRequest,
@@ -1377,6 +2097,9 @@ fn decode_event_with_global_versions(
 ) -> Option<SubmittedEvent> {
     let event_id = EventId::parse(event.id().ok()?).ok()?;
     let kind = attr(event, "kind")?;
+    if is_message_action_event(event) {
+        return None;
+    }
     let actor = teff_core::ActorId::new(attr(event, "actor").unwrap_or(UNKNOWN_ACTOR));
     match kind {
         "comment" | "reply" => {
@@ -1593,12 +2316,20 @@ fn find_footer_start(raw: &[u8]) -> usize {
         return raw.len();
     };
     let mut offset = 0usize;
+    let mut previous_blank: Option<(usize, usize)> = None;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\r', '\n']);
         if content.starts_with("[^teff-") && content.contains("]: ") {
+            if let Some((start, end)) = previous_blank
+                && end == offset
+            {
+                return start;
+            }
             return offset;
         }
-        offset += line.len();
+        let end = offset + line.len();
+        previous_blank = content.trim().is_empty().then_some((offset, end));
+        offset = end;
     }
     raw.len()
 }
@@ -1657,6 +2388,59 @@ fn reconstruct_raw_body(body: &[u8], markers: &[(String, usize)]) -> Result<Vec<
     Ok(output)
 }
 
+fn map_selection_start(original: usize, edits: &[BodyEdit]) -> usize {
+    let mut delta_before = 0isize;
+    for edit in edits {
+        let delta = edit.replacement.len() as isize - (edit.end - edit.start) as isize;
+        if edit.end <= original {
+            delta_before += delta;
+        } else if edit.start < original && original < edit.end {
+            return (edit.start as isize + delta_before).max(0) as usize;
+        } else if edit.start >= original {
+            break;
+        }
+    }
+    (original as isize + delta_before).max(0) as usize
+}
+
+fn map_selection_end(original: usize, edits: &[BodyEdit]) -> usize {
+    let mut delta_before = 0isize;
+    for edit in edits {
+        let delta = edit.replacement.len() as isize - (edit.end - edit.start) as isize;
+        if edit.end <= original {
+            if edit.start == edit.end && edit.start == original {
+                break;
+            }
+            delta_before += delta;
+            if edit.end == original {
+                break;
+            }
+        } else if edit.start < original {
+            return (edit.start as isize + delta_before + edit.replacement.len() as isize).max(0)
+                as usize;
+        } else {
+            break;
+        }
+    }
+    (original as isize + delta_before).max(0) as usize
+}
+
+fn map_point_right(original: usize, edits: &[BodyEdit]) -> usize {
+    let mut delta_before = 0isize;
+    for edit in edits {
+        let delta = edit.replacement.len() as isize - (edit.end - edit.start) as isize;
+        if edit.end <= original {
+            delta_before += delta;
+        } else if edit.start < original && original < edit.end {
+            return (edit.start as isize + delta_before + edit.replacement.len() as isize).max(0)
+                as usize;
+        } else if edit.start >= original {
+            break;
+        }
+    }
+    (original as isize + delta_before).max(0) as usize
+}
+
 fn make_event(
     id: EventId,
     kind: &str,
@@ -1710,13 +2494,31 @@ pub(crate) fn render_summary_for_merge(
     Ok(summary_for_events(events))
 }
 
+fn is_message_action_event(event: &EventElement) -> bool {
+    attr(event, "action").is_some() && attr(event, "message_id").is_some()
+}
+
+struct SummaryMessage {
+    kind: String,
+    actor: String,
+    text: String,
+    deleted: bool,
+}
+
 fn summary_for_events(events: &[EventElement]) -> String {
+    if events.iter().any(is_message_action_event) {
+        return summary_for_events_with_actions(events);
+    }
     let Some(event) = events
         .iter()
         .max_by(|left, right| left.id().unwrap_or("").cmp(right.id().unwrap_or("")))
     else {
         return "Discussion".to_owned();
     };
+    summarize_event(event)
+}
+
+fn summarize_event(event: &EventElement) -> String {
     let kind = attr(event, "kind").unwrap_or("event");
     let actor = attr(event, "actor").unwrap_or(UNKNOWN_ACTOR);
     let text = match kind {
@@ -1763,6 +2565,103 @@ fn summary_for_events(events: &[EventElement]) -> String {
         other => format!("{other} by {actor}"),
     };
     sanitize_summary(&text)
+}
+
+fn summary_for_events_with_actions(events: &[EventElement]) -> String {
+    let mut messages = BTreeMap::<String, SummaryMessage>::new();
+    let mut actions = Vec::new();
+    for event in events {
+        if is_message_action_event(event) {
+            actions.push(event);
+            continue;
+        }
+        let kind = attr(event, "kind").unwrap_or("event");
+        if (kind == "comment" || kind == "reply")
+            && let Ok(id) = event.id()
+        {
+            messages.insert(
+                id.to_owned(),
+                SummaryMessage {
+                    kind: kind.to_owned(),
+                    actor: attr(event, "actor").unwrap_or(UNKNOWN_ACTOR).to_owned(),
+                    text: attr(event, "text")
+                        .or_else(|| attr(event, "body"))
+                        .unwrap_or("")
+                        .to_owned(),
+                    deleted: false,
+                },
+            );
+        }
+    }
+    actions.sort_by(|left, right| left.id().unwrap_or("").cmp(right.id().unwrap_or("")));
+    for action in &actions {
+        let Some(target) = attr(action, "message_id") else {
+            continue;
+        };
+        let Some(message) = messages.get_mut(target) else {
+            continue;
+        };
+        match attr(action, "action").unwrap_or("") {
+            "edit" => {
+                if !message.deleted {
+                    message.text = attr(action, "value").unwrap_or("").to_owned();
+                }
+            }
+            "delete" => {
+                message.deleted = true;
+            }
+            _ => {}
+        }
+    }
+
+    let mut others = events
+        .iter()
+        .filter(|event| !is_message_action_event(event))
+        .collect::<Vec<_>>();
+    others.sort_by(|left, right| right.id().unwrap_or("").cmp(left.id().unwrap_or("")));
+    for event in others {
+        let kind = attr(event, "kind").unwrap_or("event");
+        if kind == "comment" || kind == "reply" {
+            let Some(message) = event.id().ok().and_then(|id| messages.get(id)) else {
+                continue;
+            };
+            if message.deleted {
+                continue;
+            }
+            let label = if message.kind == "reply" {
+                "Reply"
+            } else {
+                "Comment"
+            };
+            let text = format!(
+                "{label} by {}: {}",
+                message.actor,
+                sanitize_snippet(&message.text)
+            );
+            return sanitize_summary(&text);
+        }
+        return summarize_event(event);
+    }
+
+    if let Some(delete) = actions
+        .iter()
+        .rev()
+        .find(|action| attr(action, "action") == Some("delete"))
+    {
+        let actor = attr(delete, "actor").unwrap_or(UNKNOWN_ACTOR);
+        let kind = attr(delete, "message_id")
+            .and_then(|target| messages.get(target))
+            .map(|message| message.kind.as_str())
+            .unwrap_or("comment");
+        let label = if kind == "reply" { "Reply" } else { "Comment" };
+        return sanitize_summary(&format!("{label} deleted by {actor}"));
+    }
+    if let Some(action) = actions.last() {
+        let actor = attr(action, "actor").unwrap_or(UNKNOWN_ACTOR);
+        let name = attr(action, "action").unwrap_or("action");
+        return sanitize_summary(&format!("{name} by {actor}"));
+    }
+    "Discussion".to_owned()
 }
 
 fn sanitize_snippet(text: &str) -> String {

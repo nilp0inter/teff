@@ -124,6 +124,22 @@ impl TeffService {
         Self::open_session(path)?.direct_edit(expected, request)
     }
 
+    pub fn desktop_direct_edit(
+        path: impl AsRef<Path>,
+        expected: &ContentToken,
+        request: &DirectEditRequest,
+    ) -> Result<DocumentView, ServiceError> {
+        Self::open_session(path)?.desktop_direct_edit(expected, request)
+    }
+
+    pub fn review(
+        path: impl AsRef<Path>,
+        expected: &ContentToken,
+        request: &ReviewRequest,
+    ) -> Result<DocumentView, ServiceError> {
+        Self::open_session(path)?.review(expected, request)
+    }
+
     pub fn check_paths<P: AsRef<Path>>(
         paths: &[P],
         strict: bool,
@@ -275,6 +291,38 @@ impl DocumentSession {
         request: &DirectEditRequest,
     ) -> Result<DocumentView, ServiceError> {
         self.mutate(expected, |loaded| loaded.prepare_direct_edit(request))
+    }
+
+    pub fn desktop_direct_edit(
+        &self,
+        expected: &ContentToken,
+        request: &DirectEditRequest,
+    ) -> Result<DocumentView, ServiceError> {
+        self.mutate(expected, |loaded| {
+            loaded.prepare_desktop_direct_edit(request)
+        })
+    }
+
+    pub fn review(
+        &self,
+        expected: &ContentToken,
+        request: &ReviewRequest,
+    ) -> Result<DocumentView, ServiceError> {
+        let raw = read_bytes_locked(&self.path, &self.lock)?;
+        let actual = ContentToken::from_bytes(&raw);
+        if &actual != expected {
+            return Err(ServiceError::StaleContentToken {
+                expected: expected.0.clone(),
+                actual: actual.0,
+            });
+        }
+        let loaded = LoadedDocument::load(raw)?;
+        let new_raw = loaded.prepare_review(request)?;
+        if !request.preview {
+            atomic_write(&self.path, &new_raw)?;
+        }
+        let next = LoadedDocument::load(new_raw)?;
+        Ok(next.view(&self.path))
     }
 
     fn mutate<F>(&self, expected: &ContentToken, prepare: F) -> Result<DocumentView, ServiceError>

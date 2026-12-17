@@ -537,3 +537,57 @@ pub struct BodyEdit {
 pub struct DirectEditRequest {
     pub edits: Vec<BodyEdit>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewStep {
+    Accept {
+        discussion_id: String,
+        version_id: String,
+    },
+    Reject {
+        discussion_id: String,
+        version_id: String,
+    },
+    Apply {
+        discussion_id: String,
+        version_id: String,
+    },
+    Withdraw {
+        discussion_id: String,
+        version_id: String,
+    },
+    Revise {
+        discussion_id: String,
+        version_id: String,
+        replacement: String,
+    },
+    Edit {
+        discussion_id: String,
+        event_id: String,
+        value: String,
+    },
+    Delete {
+        discussion_id: String,
+        event_id: String,
+        #[serde(default)]
+        value: String,
+    },
+    React {
+        discussion_id: String,
+        event_id: String,
+        value: String,
+    },
+    Assign {
+        discussion_id: String,
+        event_id: String,
+        value: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRequest {
+    pub actor: String,
+    pub steps: Vec<ReviewStep>,
+    pub preview: bool,
+}

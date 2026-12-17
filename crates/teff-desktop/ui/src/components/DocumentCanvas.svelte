@@ -38,7 +38,6 @@
   let scrollEl = $state<HTMLDivElement | null>(null);
   let editor: TeffEditor | null = null;
   let selectionRect = $state<SelectionScreenRect | null>(null);
-  let reattachReason = $state("");
 
   // Find & Replace state
   let searchQuery = $state("");
@@ -58,6 +57,10 @@
     store.view !== null &&
       !store.view.ambiguous &&
       store.interactionMode !== "viewing" &&
+      !store.draftSuggestion &&
+      (!store.draftComment || store.selection?.start !== store.draftComment.range.start ||
+        store.selection?.end !== store.draftComment.range.end) &&
+      !store.linkPopoverOpen &&
       selectionRect !== null &&
       store.selection !== null &&
       store.selection.end > store.selection.start &&
@@ -66,7 +69,7 @@
 
   function reportAnchors(): void {
     if (editor !== null && scrollEl !== null && onAnchorPositions) {
-      onAnchorPositions(editor.getDiscussionAnchorTops(scrollEl));
+      onAnchorPositions(editor.getDiscussionAnchorTops(scrollEl, store.draftComment?.range));
     }
   }
 
@@ -92,19 +95,21 @@
         store.outline = headings;
       },
       onSuggestEdit: (capture) => {
-        store.startDraftSuggestion(capture, "inline");
+        store.startDraftSuggestion(capture);
         requestAnimationFrame(reportAnchors);
       },
-      onSuggestCommit: (capture) => {
-        void store.commitInlineSuggestion(capture).then(() => {
+      onSuggestCommit: () => {
+        void store.commitInlineSuggestion().then(() => {
           requestAnimationFrame(reportAnchors);
         });
       },
-      onSuggestCancel: () => {
-        store.cancelDraftSuggestion();
-      },
-      onDiscussionClick: (discussionId) => {
-        store.selectDiscussion(discussionId, false);
+      onEditProposal: (id, version, offset) => store.editOwnSuggestion(id, version, offset),
+      onDiscussionClick: (discussionId, focusReply) => {
+        if (discussionId) store.historyOpen = false;
+        if (discussionId !== null || store.selectedDiscussionId !== null) {
+          store.selectDiscussion(discussionId, false);
+        }
+        if (discussionId && focusReply) store.focusReplyId = discussionId;
       },
       onMappingError: (message) => {
         store.pushToast("warn", message, 5000);
@@ -125,6 +130,9 @@
     // Recompute anchor positions whenever the document view or selection changes.
     void store.view;
     void store.selectedDiscussionId;
+    void store.draftComment?.range;
+    void store.commentDisplay;
+    void store.historyOpen;
     void store.surfaceMode;
     requestAnimationFrame(reportAnchors);
   });
@@ -170,14 +178,9 @@
       store.pushToast("info", "Highlight the new target text in the document first.");
       return;
     }
-    const ok = await store.reattachDiscussion(
-      store.reattachingDiscussionId,
-      store.selection,
-      reattachReason || "Reattached target after edit",
+    await store.reattachDiscussion(
+      store.reattachingDiscussionId, store.selection, "Moved to selected text after an edit",
     );
-    if (ok) {
-      reattachReason = "";
-    }
   }
 </script>
 
@@ -191,10 +194,9 @@
       <div class="banner-text">
         <ShieldAlert size={16} />
         <span>
-          <strong>Integrity issue detected.</strong>
           {store.view.ambiguous
-            ? "Ambiguous Teff boundaries make this document read-only until recovered."
-            : "Quarantined metadata blocks committing until explicit recovery."}
+            ? "Teff cannot safely separate the document from its comments. This file is read-only."
+            : "Some comments could not be read. Repair the file before you sync."}
         </span>
       </div>
       <button
@@ -237,7 +239,7 @@
       <div class="banner-text">
         <AlertTriangle size={15} />
         <span>
-          <strong>Reattach mode:</strong> Highlight the new text in the document, add a brief note, and confirm.
+          Select the passage for this comment.
         </span>
       </div>
       <form
@@ -247,26 +249,17 @@
           void confirmReattach();
         }}
       >
-        <input
-          type="text"
-          class="input reattach-input"
-          placeholder="Reason (e.g. paragraph rewritten)"
-          bind:value={reattachReason}
-        />
         <button
           type="submit"
           class="btn btn-primary btn-sm"
           disabled={store.selection === null || store.selection.end <= store.selection.start}
         >
-          Confirm
+          Move here
         </button>
         <button
           type="button"
           class="btn btn-ghost btn-sm"
-          onclick={() => {
-            store.reattachingDiscussionId = null;
-            reattachReason = "";
-          }}
+          onclick={() => (store.reattachingDiscussionId = null)}
         >
           Cancel
         </button>
@@ -278,7 +271,7 @@
     <div class="mode-strip">
       <Sparkles size={13} />
       <span>
-        Suggesting mode — type or delete directly in the document · click away or press <kbd>Ctrl+Enter</kbd> to save · <kbd>Esc</kbd> to cancel
+        Your edits are suggestions. Teff saves them automatically.
       </span>
     </div>
   {/if}
@@ -431,7 +424,7 @@
                 <span>Integrity issue</span>
               {:else if store.view.has_stale}
                 <AlertTriangle size={13} />
-                <span>Desynced target</span>
+                <span>Text changed</span>
               {:else}
                 <ShieldCheck size={13} />
                 <span>Verified</span>
@@ -456,7 +449,7 @@
         class="float-action float-primary"
         onmousedown={(event) => event.preventDefault()}
         onclick={() => {
-          store.startDraftComment(store.selection);
+          store.startDraftComment();
           selectionRect = null;
         }}
       >
@@ -468,7 +461,7 @@
         class="float-action"
         onmousedown={(event) => event.preventDefault()}
         onclick={() => {
-          store.startDraftSuggestion(null);
+          store.setInteractionMode("suggesting");
           selectionRect = null;
         }}
       >
@@ -565,11 +558,6 @@
     gap: 6px;
   }
 
-  .reattach-input {
-    width: 240px;
-    padding: 4px 8px;
-    font-size: 12px;
-  }
 
   .mode-strip {
     display: flex;

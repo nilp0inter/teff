@@ -10,7 +10,8 @@ use teff_service::{
     DirectEditRequest, DocumentView, GitCommitRequest, GitCommitView, GitFetchMergeRequest,
     GitMergeView, GitPushRequest, GitPushView, GitStatusView, ReattachRequest, RecoveryRequest,
     RecoveryView, ReopenRequest, ReplyRequest, ResolveRequest, ResolveSemanticConflictsRequest,
-    SemanticMergeRequest, SemanticMergeView, ServiceError, SuggestRequest, TeffService,
+    ReviewRequest, SemanticMergeRequest, SemanticMergeView, ServiceError, SuggestRequest,
+    TeffService,
 };
 
 use crate::error::CommandError;
@@ -118,7 +119,18 @@ pub fn direct_edit(
     expected: ContentToken,
     request: DirectEditRequest,
 ) -> Result<DocumentView, CommandError> {
-    Ok(TeffService::direct_edit(&path, &expected, &request)?)
+    Ok(TeffService::desktop_direct_edit(
+        &path, &expected, &request,
+    )?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn review(
+    path: String,
+    expected: ContentToken,
+    request: ReviewRequest,
+) -> Result<DocumentView, CommandError> {
+    Ok(TeffService::review(&path, &expected, &request)?)
 }
 
 #[tauri::command(rename_all = "snake_case")]

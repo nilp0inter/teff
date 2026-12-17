@@ -485,12 +485,17 @@ pub fn validate_event_element(element: &EventElement) -> Result<(), CodecError> 
 }
 
 pub(crate) fn validate_attr_value(name: &str, value: &str) -> Result<(), CodecError> {
+    let multiline = matches!(name, "text" | "body" | "value" | "replacement" | "reason");
     for ch in value.chars() {
         let code = ch as u32;
-        let invalid = matches!(ch, '\r' | '\n' | '\t')
-            || code < 0x20
-            || (0x7f..=0x9f).contains(&code)
-            || matches!(code, 0xfffe | 0xffff);
+        let invalid = if multiline && matches!(ch, '\r' | '\n' | '\t') {
+            false
+        } else {
+            matches!(ch, '\r' | '\n' | '\t')
+                || code < 0x20
+                || (0x7f..=0x9f).contains(&code)
+                || matches!(code, 0xfffe | 0xffff)
+        };
         if invalid {
             return Err(CodecError::InvalidEvent(format!(
                 "attribute `{name}` contains XML-unsafe or normalization-changing control whitespace"

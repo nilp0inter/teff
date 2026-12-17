@@ -211,7 +211,7 @@ fn valid_fixture_round_trips_and_is_canonical() {
     assert_eq!(doc.raw(), VALID);
     assert!(doc.diagnostics().is_empty());
     assert!(doc.quarantine().is_empty());
-    assert_eq!(doc.body(), b"First claim. Caf\xc3\xa9.\n\n\n");
+    assert_eq!(doc.body(), b"First claim. Caf\xc3\xa9.\n");
 
     let ids: Vec<&str> = doc
         .discussions()

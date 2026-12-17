@@ -49,7 +49,7 @@ import {
 } from "prosemirror-tables";
 import { DecorationSet, EditorView, type NodeView } from "prosemirror-view";
 
-import type { AnchorView, DocumentView } from "../api/types";
+import type { DocumentView } from "../api/types";
 import {
   buildDecorationSet,
   buildRenderedDecorationSet,
@@ -58,10 +58,11 @@ import {
   type DraftSuggestionPreview,
 } from "./decorations";
 import { computeBodyEdits } from "./edits";
+import { renderedOffsetToMarkdownOffset } from "./reviewMarkdown";
 import {
-  anchorRangeBytes,
   decodeUtf8,
   encodeUtf8,
+  isLowSurrogate,
   utf16OffsetToUtf8,
   utf16SelectionToBytes,
   utf8OffsetToUtf16,
@@ -75,7 +76,6 @@ import {
   parseRenderedMarkdown,
   renderedRangeForSourceBytes,
   renderedSelectionToBytes,
-  resolveAnchorInRendered,
   type OutlineHeading,
   type RenderedSourceMap,
 } from "./rendered";
@@ -105,11 +105,26 @@ export interface EditorFormatState {
   codeLanguage: string;
 }
 
+// Shared across the edit's undo snapshots. The version advances on each
+// successful write, even if the user has typed more characters meanwhile.
+export interface SuggestionTarget {
+  discussionId?: string;
+  versionId?: string;
+  saved?: string;
+  writing?: boolean;
+  range?: ByteRange;
+  latest?: string;
+}
+
 export interface SuggestedEditCapture {
   range: ByteRange;
   originalText: string;
   replacement: string;
+  target?: SuggestionTarget;
+  caret?: number;
 }
+
+type InlineEdit = SuggestedEditCapture & { caret: number; target: SuggestionTarget };
 
 export interface SelectionScreenRect {
   top: number;
@@ -395,11 +410,12 @@ function nextCharByteOffset(body: string, byteOffset: number): number {
   return utf16OffsetToUtf8(body, next) ?? totalBytes;
 }
 
-function popLastCodePoint(text: string): string {
-  if (text.length === 0) return "";
-  const chars = Array.from(text);
-  chars.pop();
-  return chars.join("");
+function previousCharacter(text: string, offset: number): number {
+  return offset - (offset > 1 && isLowSurrogate(text.charCodeAt(offset - 1)) ? 2 : 1);
+}
+
+function nextCharacter(text: string, offset: number): number {
+  return offset + (isLowSurrogate(text.charCodeAt(offset + 1)) ? 2 : 1);
 }
 
 export interface TeffEditorOptions {
@@ -415,9 +431,9 @@ export interface TeffEditorOptions {
   onFormatStateChange?: (state: EditorFormatState) => void;
   onOutlineChange?: (headings: OutlineHeading[]) => void;
   onSuggestEdit?: (capture: SuggestedEditCapture) => void;
-  onSuggestCommit?: (capture: SuggestedEditCapture) => void;
-  onSuggestCancel?: () => void;
-  onDiscussionClick?: (discussionId: string) => void;
+  onSuggestCommit?: () => void;
+  onEditProposal?: (discussionId: string, versionId: string, offset: number) => boolean;
+  onDiscussionClick?: (discussionId: string | null, focusReply: boolean) => void;
   onMappingError?: (message: string) => void;
 }
 
@@ -432,7 +448,9 @@ export class TeffEditor {
   private lastDocumentView: DocumentView | null = null;
   private lastSelectedDiscussionId: string | null = null;
   private draftSuggestion: DraftSuggestionPreview | null = null;
-  private inlineDraft: SuggestedEditCapture | null = null;
+  private inlineDraft: InlineEdit | null = null;
+  private suggestionUndo: InlineEdit[] = [];
+  private suggestionRedo: InlineEdit[] = [];
   private unresolved: UnresolvedAnchors = { discussions: [], proposals: [] };
   private historyUndo: HistorySnapshot[] = [];
   private historyRedo: HistorySnapshot[] = [];
@@ -453,13 +471,13 @@ export class TeffEditor {
   }
 
   private readonly handleOutsideMouseDown = (event: MouseEvent): void => {
-    if (this.inlineDraft === null) return;
+    if (event.defaultPrevented || this.inlineDraft === null) return;
     const target = event.target;
     if (!(target instanceof Node)) return;
     if (this.view.dom.contains(target)) return;
     if (
       target instanceof Element &&
-      target.closest(".composer-suggestion") !== null
+      target.closest("[data-add-comment], [data-history-command]") !== null
     ) {
       return;
     }
@@ -514,27 +532,51 @@ export class TeffEditor {
       dispatchTransaction: (transaction) => this.dispatch(transaction),
       handleTextInput: (_viewInstance, _from, _to, text) =>
         this.handleSuggestTextInput(text),
-      handleKeyDown: (_viewInstance, event) =>
-        this.handleSuggestKeyDown(event),
+      handleKeyDown: (view, event) => {
+        // ProseMirror treats a DOM jump to the start just after focus as a
+        // browser reset. Record explicit navigation before the next edit.
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey &&
+            !event.isComposing && (event.key === "Home" || event.key === "End")) {
+          this.commitInlineSuggestDraft();
+          const doc = view.state.doc;
+          this.dispatchSelection(event.key === "Home" ? Selection.atStart(doc) : Selection.atEnd(doc), true);
+          return true;
+        }
+        return this.handleSuggestKeyDown(event);
+      },
       handlePaste: (viewInstance, event) =>
         this.handlePaste(viewInstance, event),
       handleDOMEvents: {
-        mousedown: () => {
-          if (this.inlineDraft !== null) {
-            this.commitInlineSuggestDraft();
+        mousedown: (_view, event) => {
+          if (event.button !== 0 || !(event.target instanceof Element)) return false;
+          const widget = event.target.closest<HTMLElement>(".teff-suggestion-ins");
+          if (widget && this.editable && this.interactionMode !== "viewing") {
+            const offset = this.widgetOffset(widget, event.clientX, event.clientY);
+            if (widget.classList.contains("teff-draft-ins") && this.inlineDraft) {
+              event.preventDefault();
+              this.applyInlineDraft(this.inlineDraft,
+                renderedOffsetToMarkdownOffset(this.inlineDraft.replacement, offset), false);
+              return true;
+            }
+            const { discussionId, proposalId } = widget.dataset;
+            if (discussionId && proposalId &&
+                this.options.onEditProposal?.(discussionId, proposalId, offset)) {
+              event.preventDefault();
+              return true;
+            }
           }
+          this.commitInlineSuggestDraft();
           return false;
         },
         click: (_view, event) => {
           const target = event.target;
           if (!(target instanceof Element)) return false;
-          const annotated = target.closest("[data-discussion-id]");
-          if (annotated instanceof HTMLElement) {
-            const id = annotated.dataset["discussionId"];
-            if (id !== undefined && id.length > 0) {
-              this.options.onDiscussionClick?.(id);
-            }
-          }
+          if (!this.view.state.selection.empty) return false;
+          if (this.inlineDraft && target.closest(".teff-suggestion-ins")) return true;
+          const annotated = target.closest<HTMLElement>("[data-discussion-id]");
+          // Keep the text caret when the user clicks editable highlighted prose.
+          const widget = annotated?.matches(".teff-suggestion-ins, .teff-anchor-dot, .teff-discussion-pin");
+          this.options.onDiscussionClick?.(annotated?.dataset["discussionId"] ?? null, !!widget);
           return false;
         },
       },
@@ -615,12 +657,63 @@ export class TeffEditor {
     ];
   }
 
-  private applyInlineDraft(next: SuggestedEditCapture): void {
-    this.inlineDraft = next;
-    this.setDraftSuggestion({
-      range: next.range,
-      replacement: next.replacement,
-    });
+  private widgetOffset(widget: HTMLElement, x: number, y: number): number {
+    const point = document.caretPositionFromPoint?.(x, y);
+    const fallback = point ? null : document.caretRangeFromPoint?.(x, y);
+    const node = point?.offsetNode ?? fallback?.startContainer;
+    if (node && widget.contains(node)) {
+      const prefix = document.createRange();
+      prefix.selectNodeContents(widget);
+      prefix.setEnd(node, point?.offset ?? fallback!.startOffset);
+      return prefix.toString().length;
+    }
+    // Some WebViews report the edge of the non-editable widget instead.
+    const walker = document.createTreeWalker(widget, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    let seen = 0;
+    for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+      const value = text.textContent ?? "";
+      for (let i = 0; i < value.length; i = nextCharacter(value, i)) {
+        range.setStart(text, i);
+        range.setEnd(text, nextCharacter(value, i));
+        const rect = range.getBoundingClientRect();
+        if (y < rect.top || (y <= rect.bottom && x <= rect.left + rect.width / 2)) return seen + i;
+      }
+      seen += value.length;
+    }
+    return seen;
+  }
+
+  editProposal(capture: SuggestedEditCapture, offset: number): void {
+    this.commitInlineSuggestDraft();
+    this.selectByteRange({ start: capture.range.end, end: capture.range.end });
+    const earlier = this.suggestionUndo.find((step) => step.target.versionId &&
+      step.target.versionId === capture.target?.versionId);
+    if (earlier) capture.target = earlier.target;
+    this.applyInlineDraft(capture, renderedOffsetToMarkdownOffset(capture.replacement, offset), false);
+  }
+
+  resetHistory(): void {
+    this.suggestionUndo = [];
+    this.suggestionRedo = [];
+    this.historyUndo = [];
+    this.historyRedo = [];
+    this.historyGroupActive = false;
+  }
+
+  private applyInlineDraft(next: SuggestedEditCapture, caret = next.replacement.length, record = true): void {
+    const before = this.inlineDraft;
+    const target = next.target ?? before?.target ?? {};
+    if (record) {
+      this.suggestionUndo.push(before ?? {
+        ...next, target, replacement: next.originalText, caret: next.originalText.length,
+      });
+      if (this.suggestionUndo.length > 300) this.suggestionUndo.shift();
+      this.suggestionRedo = [];
+    }
+    target.latest = next.replacement;
+    this.inlineDraft = { ...next, target, caret };
+    this.setDraftSuggestion(this.inlineDraft);
     // Collapse browser text selection to the draft end so the native selection
     // highlight doesn't obscure the inline red strikethrough + green insertion.
     if (this.view.state.selection.from !== this.view.state.selection.to) {
@@ -632,7 +725,8 @@ export class TeffEditor {
       }
       this.options.onSelectionChange(this.getSelectionRange(), null);
     }
-    this.options.onSuggestEdit?.(next);
+    this.options.onSuggestEdit?.(this.inlineDraft);
+    if (next.replacement === next.originalText && record) this.commitInlineSuggestDraft();
     // Keep keyboard focus pinned to the document canvas during inline typing.
     if (document.activeElement !== this.view.dom) {
       this.view.focus();
@@ -643,10 +737,11 @@ export class TeffEditor {
     if (this.interactionMode !== "suggesting" || !this.editable) return false;
     if (text.length === 0) return false;
     if (this.inlineDraft !== null) {
+      const { replacement, caret } = this.inlineDraft;
       this.applyInlineDraft({
         ...this.inlineDraft,
-        replacement: this.inlineDraft.replacement + text,
-      });
+        replacement: replacement.slice(0, caret) + text + replacement.slice(caret),
+      }, caret + text.length);
       return true;
     }
     const range = this.getSelectionRange();
@@ -667,26 +762,38 @@ export class TeffEditor {
 
     if (event.key === "Escape" && this.inlineDraft !== null) {
       event.preventDefault();
-      this.cancelInlineSuggestDraft();
+      this.commitInlineSuggestDraft();
       return true;
     }
 
-    // Prevent Mod+Z / Mod+Y from undoing accepted document history into a suggestion.
-    if (
-      mod &&
-      (event.key.toLowerCase() === "z" || event.key.toLowerCase() === "y")
-    ) {
-      event.preventDefault();
-      if (event.key.toLowerCase() === "z" && !event.shiftKey && this.inlineDraft !== null) {
-        if (this.inlineDraft.replacement.length > 0) {
-          this.applyInlineDraft({
-            ...this.inlineDraft,
-            replacement: popLastCodePoint(this.inlineDraft.replacement),
-          });
-        } else {
-          this.cancelInlineSuggestDraft();
-        }
+    // The preview is a widget, not part of ProseMirror's editable document.
+    // Correcting a typo inside it must not start a second suggestion.
+    const draft = this.inlineDraft;
+    if (draft && !mod && !event.altKey && (!event.shiftKey || event.key === "Backspace")) {
+      const { replacement, caret } = draft;
+      if ((event.key === "ArrowLeft" || event.key === "Backspace") && caret > 0) {
+        event.preventDefault();
+        const previous = previousCharacter(replacement, caret);
+        this.applyInlineDraft(event.key === "ArrowLeft" ? draft : {
+          ...draft, replacement: replacement.slice(0, previous) + replacement.slice(caret),
+        }, previous, event.key !== "ArrowLeft");
+        return true;
       }
+      if ((event.key === "ArrowRight" || event.key === "Delete") && caret < replacement.length) {
+        event.preventDefault();
+        const next = nextCharacter(replacement, caret);
+        if (event.key === "ArrowRight") this.applyInlineDraft(draft, next, false);
+        else this.applyInlineDraft({
+          ...draft, replacement: replacement.slice(0, caret) + replacement.slice(next),
+        }, caret);
+        return true;
+      }
+    }
+
+    if (mod && !event.altKey && ["z", "y"].includes(event.key.toLowerCase())) {
+      event.preventDefault();
+      if (event.key.toLowerCase() === "z" && !event.shiftKey) this.undo();
+      else this.redo();
       return true;
     }
 
@@ -709,15 +816,19 @@ export class TeffEditor {
       return this.handleSuggestTextInput(event.key);
     }
 
+    // Once persisted, an edit has a fixed target. Deleting adjacent original
+    // text must not silently change the target of an existing discussion.
+    if (draft && (draft.target.discussionId || draft.target.writing) && !mod &&
+        (event.key === "Backspace" || event.key === "Delete")) {
+      const edge = event.key === "Backspace" ? draft.range.start : draft.range.end;
+      this.commitInlineSuggestDraft();
+      this.selectByteRange({ start: edge, end: edge });
+    }
+
     if (event.key === "Backspace" && !mod) {
       event.preventDefault();
       if (this.inlineDraft !== null) {
-        if (this.inlineDraft.replacement.length > 0) {
-          this.applyInlineDraft({
-            ...this.inlineDraft,
-            replacement: popLastCodePoint(this.inlineDraft.replacement),
-          });
-        } else if (this.inlineDraft.range.start > 0) {
+        if (this.inlineDraft.range.start > 0) {
           const nextStart = prevCharByteOffset(
             this.sourceBody,
             this.inlineDraft.range.start,
@@ -730,8 +841,8 @@ export class TeffEditor {
               nextRange.start,
               nextRange.end,
             ),
-            replacement: "",
-          });
+            replacement: this.inlineDraft.replacement,
+          }, 0);
         }
         return true;
       }
@@ -808,13 +919,16 @@ export class TeffEditor {
 
     if (
       this.inlineDraft !== null &&
-      !event.shiftKey &&
       (event.key === "ArrowLeft" ||
         event.key === "ArrowRight" ||
         event.key === "ArrowUp" ||
         event.key === "ArrowDown" ||
         event.key === "Home" ||
-        event.key === "End")
+        event.key === "End" ||
+        event.key === "PageUp" ||
+        event.key === "PageDown" ||
+        event.key === "Tab" ||
+        (mod && event.key.toLowerCase() === "a"))
     ) {
       this.commitInlineSuggestDraft();
       return false;
@@ -828,30 +942,30 @@ export class TeffEditor {
     if (draft === null) return;
     this.inlineDraft = null;
     this.setDraftSuggestion(null);
-    if (draft.replacement === draft.originalText) {
-      this.options.onSuggestCancel?.();
-      return;
-    }
-    this.options.onSuggestCommit?.(draft);
+    this.options.onSuggestCommit?.();
   }
 
-  cancelInlineSuggestDraft(): void {
-    if (this.inlineDraft === null) return;
-    this.inlineDraft = null;
-    this.setDraftSuggestion(null);
-    this.options.onSuggestCancel?.();
-  }
-
-  syncInlineSuggestDraft(replacement: string): void {
-    if (this.inlineDraft !== null) {
-      this.inlineDraft = { ...this.inlineDraft, replacement };
-    }
-    if (this.draftSuggestion !== null) {
-      this.setDraftSuggestion({
-        range: this.draftSuggestion.range,
-        replacement,
-      });
-    }
+  private restoreSuggestion(from: InlineEdit[], to: InlineEdit[]): boolean {
+    const step = from.pop();
+    if (!step) return false;
+    const current = this.inlineDraft;
+    if (current?.target !== step.target) this.commitInlineSuggestDraft();
+    // A series of backspaces widens the target before its first save.
+    // Undo restores just the removed characters inside that fixed target.
+    const range = step.target.range ?? step.range;
+    const prefix = sliceBodyBytes(this.sourceBody, range.start, step.range.start);
+    const suffix = sliceBodyBytes(this.sourceBody, step.range.end, range.end);
+    const restored = {
+      ...step, range, originalText: prefix + step.originalText + suffix,
+      replacement: prefix + step.replacement + suffix, caret: prefix.length + step.caret,
+    };
+    const previous = step.target.latest ?? step.target.saved ?? step.originalText;
+    to.push(current?.target === step.target ? current :
+      { ...restored, replacement: previous, caret: previous.length });
+    this.selectByteRange({ start: range.end, end: range.end });
+    this.applyInlineDraft(restored, restored.caret, false);
+    if (restored.replacement === restored.originalText) this.commitInlineSuggestDraft();
+    return true;
   }
 
   private handlePaste(view: EditorView, event: ClipboardEvent): boolean {
@@ -1145,10 +1259,19 @@ export class TeffEditor {
    */
   getDiscussionAnchorTops(
     scrollContainer: HTMLElement,
+    composer?: ByteRange,
   ): Record<string, number> {
     const result: Record<string, number> = {};
     const containerRect = scrollContainer.getBoundingClientRect();
     const scrollTop = scrollContainer.scrollTop;
+    if (composer) {
+      const offset = this.sourceMap
+        ? renderedRangeForSourceBytes(this.sourceMap, composer)?.from
+        : (utf8OffsetToUtf16(this.sourceBody, composer.start) ?? 0) + 1;
+      if (offset !== undefined) {
+        result["composer"] = this.view.coordsAtPos(offset).top - containerRect.top + scrollTop;
+      }
+    }
     const nodes = this.view.dom.querySelectorAll<HTMLElement>(
       "[data-discussion-id]",
     );
@@ -1268,17 +1391,15 @@ export class TeffEditor {
     }
   }
 
-  selectAnchor(anchor: AnchorView): boolean {
-    if (this.mode === "source") {
-      const body = this.getBody();
-      const range = anchorRangeBytes(anchor, encodeUtf8(body));
-      if (range === null) return false;
-      return this.selectByteRange(range);
-    }
-    if (this.sourceMap === null) return false;
-    const resolution = resolveAnchorInRendered(this.sourceMap, anchor);
-    if (resolution.status !== "resolved") return false;
-    return this.setRenderedSelection(resolution.from, resolution.to);
+  collapseSelection(): void {
+    const { selection, doc } = this.view.state;
+    if (!selection.empty) this.dispatchSelection(TextSelection.near(doc.resolve(selection.to)), false);
+  }
+
+  scrollToDiscussion(id: string): void {
+    // Don't select the quoted text: the next keystroke would replace it.
+    this.view.dom.querySelector(`[data-discussion-id="${CSS.escape(id)}"]`)
+      ?.scrollIntoView({ block: "nearest" });
   }
 
   selectByteRange(range: ByteRange): boolean {
@@ -1419,6 +1540,7 @@ export class TeffEditor {
   }
 
   setDraftSuggestion(draft: DraftSuggestionPreview | null): void {
+    if (!draft && !this.draftSuggestion && !this.inlineDraft) return;
     this.draftSuggestion = draft;
     if (draft === null) {
       this.inlineDraft = null;
@@ -1441,6 +1563,9 @@ export class TeffEditor {
   ): UnresolvedAnchors {
     this.lastDocumentView = view;
     this.lastSelectedDiscussionId = selectedDiscussionId;
+    if (draftSuggestion && this.inlineDraft?.target.discussionId) {
+      draftSuggestion = { ...draftSuggestion, discussionId: this.inlineDraft.target.discussionId };
+    }
     this.draftSuggestion = draftSuggestion;
     if (this.mode === "source") {
       const decorations = buildDecorationSet(
@@ -1511,6 +1636,8 @@ export class TeffEditor {
     transaction: Transaction,
   ): void {
     if (oldBody === newBody) return;
+    this.suggestionUndo = [];
+    this.suggestionRedo = [];
     const now =
       typeof performance !== "undefined" ? performance.now() : Date.now();
     const boundary =
@@ -1599,6 +1726,10 @@ export class TeffEditor {
   }
 
   undo(): boolean {
+    if (!this.editable || this.interactionMode === "viewing") return false;
+    if (this.interactionMode === "suggesting") {
+      return this.restoreSuggestion(this.suggestionUndo, this.suggestionRedo);
+    }
     const previous = this.historyUndo.pop();
     if (previous === undefined) return false;
     const current: HistorySnapshot = {
@@ -1613,6 +1744,10 @@ export class TeffEditor {
   }
 
   redo(): boolean {
+    if (!this.editable || this.interactionMode === "viewing") return false;
+    if (this.interactionMode === "suggesting") {
+      return this.restoreSuggestion(this.suggestionRedo, this.suggestionUndo);
+    }
     const next = this.historyRedo.pop();
     if (next === undefined) return false;
     const current: HistorySnapshot = {

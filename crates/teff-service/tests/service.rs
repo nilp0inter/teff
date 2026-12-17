@@ -47,6 +47,42 @@ fn comment(
 }
 
 #[test]
+fn caret_comment_reopens_without_a_written_reply() {
+    let dir = TempDir::new().expect("tempdir");
+    let (path, view) = write_file(&dir, "doc.md", "Café here\n".as_bytes());
+    let point = "Café".len();
+    let view = comment(&path, &view.content_token, point, point, "Add detail here");
+    let id = view.discussions[0].id.clone();
+    let resolved = TeffService::resolve(
+        &path,
+        &view.content_token,
+        &ResolveRequest {
+            actor: "alice".to_owned(),
+            discussion_id: id.clone(),
+        },
+    )
+    .expect("resolve caret comment");
+    assert_eq!(resolved.discussions[0].thread_status, "resolved");
+    TeffService::reopen(
+        &path,
+        &resolved.content_token,
+        &ReopenRequest {
+            actor: "bob".to_owned(),
+            discussion_id: id,
+            body: String::new(),
+        },
+    )
+    .expect("reopen without a message");
+    let reopened = TeffService::reload_document(&path).expect("reload");
+    let thread = &reopened.discussions[0];
+    assert_eq!(thread.thread_status, "reopened");
+    assert_eq!(thread.anchor.marker_endpoint, point);
+    assert_eq!(thread.anchor.byte_length, 0);
+    assert!(thread.synced);
+    assert_eq!(thread.events[0].text.as_deref(), Some("Add detail here"));
+}
+
+#[test]
 fn comment_reply_resolve_reopen_and_direct_edits() {
     let dir = TempDir::new().expect("tempdir");
     let (path, view) = write_file(&dir, "doc.md", b"aa bb cc\n");

@@ -212,6 +212,7 @@ export function renderedSelectionToBytes(
   to: number,
 ): ByteRange | null {
   if (from > to) return null;
+  if (map.body === "" && from === 1 && to === 1) return { start: 0, end: 0 };
   const covered = map.chars.filter(
     (token) => token.pos >= from && token.pos < to,
   );
@@ -271,6 +272,7 @@ export function renderedRangeForSourceBytes(
     return null;
   }
   if (sourceStart === sourceEnd) {
+    if (map.body === "") return { from: 1, to: 1 };
     for (const token of map.chars) {
       if (token.sourceStart >= 0 && sourceStart <= token.sourceStart) {
         return { from: token.pos, to: token.pos };

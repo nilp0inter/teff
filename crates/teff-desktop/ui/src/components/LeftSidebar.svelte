@@ -391,7 +391,7 @@
                           <ShieldAlert size={13} />
                         </span>
                       {:else if entry.has_desync}
-                        <span class="status-icon warn" title="Desynchronized anchor">
+                        <span class="status-icon warn" title="Commented text changed">
                           <AlertTriangle size={12} />
                         </span>
                       {/if}

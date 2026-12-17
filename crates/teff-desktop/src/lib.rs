@@ -53,6 +53,7 @@ pub fn run() {
             decide,
             apply_accepted,
             direct_edit,
+            review,
             recover_document,
             git_status,
             git_repo_root,

@@ -691,9 +691,7 @@ select:focus-visible {
   position: relative;
 }
 
-.teff-draft-ins::after,
 .teff-draft-caret {
-  content: "";
   display: inline-block;
   width: 2px;
   height: 1.1em;

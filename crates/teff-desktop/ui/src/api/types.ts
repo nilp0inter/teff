@@ -379,6 +379,31 @@ export interface ApplyAcceptedRequest {
   discussion_id: string;
 }
 
+export type ReviewStep =
+  | {
+      kind: "accept" | "reject" | "apply" | "withdraw";
+      discussion_id: string;
+      version_id: string;
+    }
+  | {
+      kind: "revise";
+      discussion_id: string;
+      version_id: string;
+      replacement: string;
+    }
+  | {
+      kind: "edit" | "delete" | "react" | "assign";
+      discussion_id: string;
+      event_id: string;
+      value: string;
+    };
+
+export interface ReviewRequest {
+  actor: string;
+  steps: ReviewStep[];
+  preview: boolean;
+}
+
 export interface BodyEdit {
   start: number;
   end: number;

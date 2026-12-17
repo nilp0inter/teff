@@ -23,17 +23,27 @@ import {
   byteRangeToPmPositions,
   encodeUtf8,
   isProposalApplied,
+  utf8OffsetToUtf16,
   type ByteRange,
 } from "./offsets";
 import {
   renderedRangeForSourceBytes,
   resolveAnchorInRendered,
   type RenderedSourceMap,
+  type RenderedTextToken,
 } from "./rendered";
+import {
+  appendReviewMarkdown,
+  appendReviewMarkdownNodes,
+  reviewMarkdownNodesWithCaret,
+} from "./reviewMarkdown";
 
 export interface DraftSuggestionPreview {
   range: ByteRange;
   replacement: string;
+  caret?: number;
+  discussionId?: string;
+  versionId?: string;
 }
 
 export interface RenderedDecorationResult {
@@ -125,6 +135,15 @@ function createDiscussionPin(
   return pin;
 }
 
+function setInlineWidgetIds(
+  span: HTMLElement,
+  discussionId: string | null,
+  proposalId: string | null,
+): void {
+  if (discussionId !== null) span.dataset["discussionId"] = discussionId;
+  if (proposalId !== null) span.dataset["proposalId"] = proposalId;
+}
+
 function createInlineInsertionWidget(
   text: string,
   className: string,
@@ -134,9 +153,8 @@ function createInlineInsertionWidget(
 ): HTMLElement {
   const span = document.createElement("span");
   span.className = className;
-  if (discussionId !== null) span.dataset["discussionId"] = discussionId;
-  if (proposalId !== null) span.dataset["proposalId"] = proposalId;
-  span.textContent = text;
+  setInlineWidgetIds(span, discussionId, proposalId);
+  appendReviewMarkdown(span, text, { inline: true });
   span.title = title;
   return span;
 }
@@ -245,39 +263,59 @@ function pushDraftSuggestionDecorations(
   pos: { from: number; to: number },
   draftSuggestion: DraftSuggestionPreview,
 ): void {
+  const discussionId = draftSuggestion.discussionId ?? null;
+  const versionId = draftSuggestion.versionId ?? null;
+  const draftDelAttrs: Record<string, string> = {
+    class: "teff-suggestion teff-suggestion-del teff-draft-del",
+  };
+  if (discussionId !== null) draftDelAttrs["data-discussion-id"] = discussionId;
+  if (versionId !== null) draftDelAttrs["data-proposal-id"] = versionId;
+  const draftDelSpec: Record<string, unknown> = {
+    teffKind: "draft-del",
+    classes: draftDelAttrs.class,
+  };
+  if (discussionId !== null) draftDelSpec["discussionId"] = discussionId;
+  if (versionId !== null) draftDelSpec["proposalId"] = versionId;
   if (pos.to > pos.from) {
     decorations.push(
-      Decoration.inline(
-        pos.from,
-        pos.to,
-        { class: "teff-suggestion teff-suggestion-del teff-draft-del" },
-        { teffKind: "draft-del" },
-      ),
+      Decoration.inline(pos.from, pos.to, draftDelAttrs, draftDelSpec),
     );
   }
+  const title = "Type to suggest an edit. Press Esc to discard it.";
   decorations.push(
     Decoration.widget(
       pos.to,
       () => {
-        if (draftSuggestion.replacement.length > 0) {
-          return createInlineInsertionWidget(
-            draftSuggestion.replacement,
-            "teff-suggestion teff-suggestion-ins teff-draft-ins",
-            null,
-            null,
-            "Draft suggestion (click elsewhere or press Ctrl+Enter to save, Esc to cancel)",
-          );
+        const { replacement, caret = replacement.length } = draftSuggestion;
+        if (!replacement) {
+          const cursor = document.createElement("span");
+          cursor.className = "teff-draft-caret";
+          cursor.title = title;
+          setInlineWidgetIds(cursor, discussionId, versionId);
+          return cursor;
         }
-        const caret = document.createElement("span");
-        caret.className = "teff-draft-caret";
-        caret.title =
-          "Draft deletion (type to replace, click elsewhere or Ctrl+Enter to save, Esc to cancel)";
-        return caret;
+        const widget = document.createElement("span");
+        widget.className =
+          "teff-suggestion teff-suggestion-ins teff-draft-ins";
+        widget.title = title;
+        setInlineWidgetIds(widget, discussionId, versionId);
+        const caretIndex = Math.min(Math.max(caret, 0), replacement.length);
+        const nodes = reviewMarkdownNodesWithCaret(
+          replacement,
+          caretIndex,
+          { class: "teff-draft-caret", title },
+          { inline: true },
+        );
+        appendReviewMarkdownNodes(widget, nodes);
+        return widget;
       },
       {
         side: 1,
-        key: `teff-draft-ins:${pos.from}:${pos.to}:${draftSuggestion.replacement}`,
+        key: `teff-draft-ins:${pos.from}:${pos.to}:${draftSuggestion.caret ?? ""}:${draftSuggestion.replacement}:${discussionId ?? ""}:${versionId ?? ""}`,
         teffKind: "draft-ins",
+        classes: "teff-suggestion teff-suggestion-ins teff-draft-ins",
+        ...(discussionId !== null ? { discussionId } : {}),
+        ...(versionId !== null ? { proposalId: versionId } : {}),
       },
     ),
   );
@@ -310,9 +348,12 @@ export function buildDecorationSet(
 
   const bodyBytes = encodeUtf8(view.body);
   const textLength = docText.length;
+  const draftDiscussionId = draftSuggestion?.discussionId ?? null;
 
   view.discussions.forEach((discussion, index) => {
     const selected = discussion.id === selectedDiscussionId;
+    if (!selected && discussion.thread_status === "resolved" && discussion.synced &&
+        discussion.health === "clean") return;
     const positions = anchorPositions(
       view.body,
       bodyBytes,
@@ -349,7 +390,7 @@ export function buildDecorationSet(
         () => createDiscussionPin(discussion, index, selected),
         {
           side: 1,
-          key: `teff-pin-${discussion.id}`,
+          key: `teff-pin-${discussion.id}-${classes}`,
           teffKind: "discussion-pin",
           discussionId: discussion.id,
           classes,
@@ -357,7 +398,9 @@ export function buildDecorationSet(
       ),
     );
 
+    const suppressProposals = discussion.id === draftDiscussionId;
     for (const proposal of discussion.proposals) {
+      if (suppressProposals) continue;
       if (isProposalApplied(view.body, discussion, proposal, bodyBytes)) {
         continue;
       }
@@ -377,10 +420,11 @@ export function buildDecorationSet(
       if (proposal.superseded) titleParts.push("superseded");
       if (proposal.rejected) titleParts.push("rejected");
       const isActive =
-        !proposal.superseded &&
+        discussion.thread_status !== "resolved" && !proposal.superseded &&
         (proposal.verdict === "pending" ||
           proposal.verdict === "accepted" ||
           proposal.verdict === "opposed");
+      if (!isActive && !selected) continue;
       const sClasses = suggestionClasses(proposal, discussion, selected);
       const isDeleteOrReplace = proposalPositions.to > proposalPositions.from;
       const attrs = {
@@ -424,13 +468,13 @@ export function buildDecorationSet(
               ),
             {
               side: 1,
-              key: `teff-suggestion-ins-${proposal.version.id}`,
+              key: `teff-suggestion-ins-${proposal.version.id}-${sClasses}`,
               ...suggestionSpec,
               teffKind: "suggestion-ins",
             },
           ),
         );
-      } else if (!isDeleteOrReplace) {
+      } else if (!isDeleteOrReplace && isActive) {
         decorations.push(
           Decoration.widget(
             proposalPositions.to,
@@ -497,6 +541,230 @@ function activeInlineProposals(
   );
 }
 
+type DisplayAnchorResolution =
+  | { status: "resolved"; from: number; to: number }
+  | { status: "unresolved" };
+
+interface SyntaxCandidate {
+  index: number;
+  token: RenderedTextToken;
+  gapLength: number;
+}
+
+const MAX_SYNTAX_GAP = 8;
+const BLANK_LINE_GAP = /\r?\n[ \t]*\r?\n/;
+
+function markDepth(token: RenderedTextToken): number {
+  if (token.marks.length === 0) return 0;
+  return token.marks.split("|").filter((part) => part.length > 0).length;
+}
+
+function sourceRangeForAnchor(
+  map: RenderedSourceMap,
+  anchor: AnchorView,
+): { start: number; end: number } | null {
+  const bytes = encodeUtf8(map.body);
+  const range = anchorRangeBytes(anchor, bytes);
+  if (range === null || range.end > bytes.length || range.start > range.end) {
+    return null;
+  }
+  const start = utf8OffsetToUtf16(map.body, range.start);
+  const end = utf8OffsetToUtf16(map.body, range.end);
+  if (start === null || end === null || start > end) return null;
+  return { start, end };
+}
+
+function overlapsImageSyntax(body: string, start: number, end: number): boolean {
+  const pattern =
+    /!\[[^\]\r\n]*\]\([^)\r\n]*\)|!\[[^\]\r\n]*\]\[[^\]\r\n]*\]/g;
+  let match = pattern.exec(body);
+  while (match !== null) {
+    const matchStart = match.index;
+    const matchEnd = matchStart + match[0].length;
+    if (start < matchEnd && end > matchStart) return true;
+    match = pattern.exec(body);
+  }
+  return false;
+}
+
+function syntaxCandidate(
+  map: RenderedSourceMap,
+  token: RenderedTextToken,
+  index: number,
+  before: boolean,
+  start: number,
+  end: number,
+): SyntaxCandidate | null {
+  const gap = before
+    ? map.body.slice(token.sourceEnd, start)
+    : map.body.slice(end, token.sourceStart);
+  if (gap.length > MAX_SYNTAX_GAP || BLANK_LINE_GAP.test(gap)) return null;
+  return { index, token, gapLength: gap.length };
+}
+
+function chooseSyntaxCandidate(
+  before: SyntaxCandidate | null,
+  after: SyntaxCandidate | null,
+): SyntaxCandidate | null {
+  if (before === null) return after;
+  if (after === null) return before;
+  const beforeMarks = markDepth(before.token);
+  const afterMarks = markDepth(after.token);
+  if (beforeMarks !== afterMarks) {
+    return beforeMarks > afterMarks ? before : after;
+  }
+  if (before.gapLength !== after.gapLength) {
+    return before.gapLength < after.gapLength ? before : after;
+  }
+  // Prefix syntax (heading, list, quote, fence) belongs to the following
+  // content; closing inline delimiters normally resolve through markDepth.
+  return after;
+}
+
+function validTokenAt(
+  map: RenderedSourceMap,
+  index: number,
+): RenderedTextToken | null {
+  const token = map.chars[index];
+  if (token === undefined || token.sourceStart < 0 || token.sourceEnd < 0) {
+    return null;
+  }
+  return token;
+}
+
+function tokenRunAround(
+  map: RenderedSourceMap,
+  index: number,
+): { from: number; to: number } | null {
+  const center = validTokenAt(map, index);
+  if (center === null) return null;
+  let left = index;
+  let right = index;
+  let current = center;
+  while (left > 0) {
+    const candidate = validTokenAt(map, left - 1);
+    if (
+      candidate === null ||
+      candidate.sourceEnd !== current.sourceStart ||
+      candidate.pos + 1 !== current.pos
+    ) {
+      break;
+    }
+    left -= 1;
+    current = candidate;
+  }
+  current = center;
+  while (right < map.chars.length - 1) {
+    const candidate = validTokenAt(map, right + 1);
+    if (
+      candidate === null ||
+      current.sourceEnd !== candidate.sourceStart ||
+      current.pos + 1 !== candidate.pos
+    ) {
+      break;
+    }
+    right += 1;
+    current = candidate;
+  }
+  while (left <= right) {
+    const first = validTokenAt(map, left);
+    if (first === null || !/\s/.test(first.char)) break;
+    left += 1;
+  }
+  while (left <= right) {
+    const last = validTokenAt(map, right);
+    if (last === null || !/\s/.test(last.char)) break;
+    right -= 1;
+  }
+  const first = validTokenAt(map, left);
+  const last = validTokenAt(map, right);
+  if (first === null || last === null || first.pos > last.pos) return null;
+  return { from: first.pos, to: last.pos + 1 };
+}
+
+function resolveSyntaxOnlyAnchor(
+  doc: ProseMirrorNode,
+  map: RenderedSourceMap,
+  anchor: AnchorView,
+): DisplayAnchorResolution | null {
+  const range = sourceRangeForAnchor(map, anchor);
+  if (range === null) return null;
+  const { start, end } = range;
+  let prevIndex: number | null = null;
+  let prevToken: RenderedTextToken | null = null;
+  let nextIndex: number | null = null;
+  let nextToken: RenderedTextToken | null = null;
+  for (let index = 0; index < map.chars.length; index += 1) {
+    const token = map.chars[index];
+    if (token === undefined || token.sourceStart < 0 || token.sourceEnd < 0) {
+      continue;
+    }
+    if (token.sourceEnd <= start) {
+      if (prevToken === null || token.sourceEnd > prevToken.sourceEnd) {
+        prevToken = token;
+        prevIndex = index;
+      }
+    } else if (token.sourceStart >= end) {
+      if (nextToken === null || token.sourceStart < nextToken.sourceStart) {
+        nextToken = token;
+        nextIndex = index;
+      }
+    }
+  }
+  let pinPos: number | null = null;
+  if (prevToken !== null && nextToken !== null) {
+    const beforeGap = start - prevToken.sourceEnd;
+    const afterGap = nextToken.sourceStart - end;
+    pinPos = beforeGap <= afterGap ? prevToken.pos + 1 : nextToken.pos;
+  } else if (prevToken !== null) {
+    pinPos = prevToken.pos + 1;
+  } else if (nextToken !== null) {
+    pinPos = nextToken.pos;
+  }
+  const docSize = doc.content.size;
+  if (pinPos === null) pinPos = Math.min(1, docSize);
+  const pin = Math.min(Math.max(pinPos, 0), docSize);
+  const pinResolution: DisplayAnchorResolution = {
+    status: "resolved",
+    from: pin,
+    to: pin,
+  };
+  if (start === end) return pinResolution;
+  const slice = map.body.slice(start, end);
+  if (slice.trim().length === 0 || overlapsImageSyntax(map.body, start, end)) {
+    return pinResolution;
+  }
+  const before =
+    prevToken !== null && prevIndex !== null
+      ? syntaxCandidate(map, prevToken, prevIndex, true, start, end)
+      : null;
+  const after =
+    nextToken !== null && nextIndex !== null
+      ? syntaxCandidate(map, nextToken, nextIndex, false, start, end)
+      : null;
+  const chosen = chooseSyntaxCandidate(before, after);
+  if (chosen === null) return pinResolution;
+  const run = tokenRunAround(map, chosen.index);
+  if (run === null) return pinResolution;
+  return { status: "resolved", from: run.from, to: run.to };
+}
+
+function resolveDisplayAnchor(
+  doc: ProseMirrorNode,
+  map: RenderedSourceMap,
+  anchor: AnchorView,
+): DisplayAnchorResolution {
+  const resolved = resolveAnchorInRendered(map, anchor);
+  if (resolved.status === "resolved") {
+    return { status: "resolved", from: resolved.from, to: resolved.to };
+  }
+  if (resolved.reason === "unmapped") {
+    const fallback = resolveSyntaxOnlyAnchor(doc, map, anchor);
+    if (fallback !== null) return fallback;
+  }
+  return { status: "unresolved" };
+}
+
 export function buildRenderedDecorationSet(
   doc: ProseMirrorNode,
   map: RenderedSourceMap,
@@ -516,15 +784,19 @@ export function buildRenderedDecorationSet(
   const unresolvedDiscussions: string[] = [];
   const unresolvedProposals: string[] = [];
   const bodyBytes = encodeUtf8(view.body);
+  const draftDiscussionId = draftSuggestion?.discussionId ?? null;
 
   for (const discussion of view.discussions) {
     const selected = discussion.id === selectedDiscussionId;
     const resolvedHidden =
       discussion.thread_status === "resolved" && !selected && discussion.synced && discussion.health === "clean";
     const classes = discussionClasses(discussion, selected);
-    const resolution = resolveAnchorInRendered(map, discussion.anchor);
+    const resolution = resolveDisplayAnchor(doc, map, discussion.anchor);
 
-    const activeProposals = activeInlineProposals(view.body, bodyBytes, discussion);
+    const suppressProposals = discussion.id === draftDiscussionId;
+    const activeProposals = suppressProposals
+      ? []
+      : activeInlineProposals(view.body, bodyBytes, discussion);
     const hasInlineSuggestion =
       activeProposals.length > 0 && discussion.thread_status !== "resolved";
 
@@ -559,7 +831,7 @@ export function buildRenderedDecorationSet(
             },
             {
               side: 1,
-              key: `teff-dot-${discussion.id}`,
+              key: `teff-dot-${discussion.id}-${classes}`,
               teffKind: "discussion",
               discussionId: discussion.id,
               classes,
@@ -570,20 +842,18 @@ export function buildRenderedDecorationSet(
     }
 
     for (const proposal of discussion.proposals) {
+      if (suppressProposals) continue;
       if (isProposalApplied(view.body, discussion, proposal, bodyBytes)) {
         continue;
       }
       const displayAnchor = proposalAnchorForDisplay(discussion, proposal);
       if (displayAnchor === null) continue;
-      const proposalResolution = resolveAnchorInRendered(map, displayAnchor);
+      const proposalResolution = resolveDisplayAnchor(doc, map, displayAnchor);
       if (proposalResolution.status === "unresolved") {
         unresolvedProposals.push(proposal.version.id);
         continue;
       }
-      const isActive = activeProposals.some(
-        (candidate) => candidate.version.id === proposal.version.id,
-      );
-      if (!isActive && !selected) continue;
+      if (!hasInlineSuggestion || !activeProposals.includes(proposal)) continue;
 
       const sClasses = suggestionClasses(proposal, discussion, selected);
       const isDeleteOrReplace = proposalResolution.to > proposalResolution.from;
@@ -618,7 +888,7 @@ export function buildRenderedDecorationSet(
         );
       }
 
-      if (effectText.length > 0 && isActive) {
+      if (effectText.length > 0) {
         decorations.push(
           Decoration.widget(
             proposalResolution.to,
@@ -632,7 +902,7 @@ export function buildRenderedDecorationSet(
               ),
             {
               side: 1,
-              key: `teff-suggestion-ins-${proposal.version.id}`,
+              key: `teff-suggestion-ins-${proposal.version.id}-${sClasses}`,
               ...suggestionSpec,
               teffKind: "suggestion-ins",
             },

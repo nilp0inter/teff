@@ -10,8 +10,9 @@ import {
 } from "../api/backend";
 import { createDemoBackend } from "../api/demoBackend";
 import type {
-  DecisionChoice,
   DiscussionView,
+  ProposalView,
+  ReviewStep,
   DocumentToken,
   DocumentView,
   GitCommitSummary,
@@ -33,10 +34,12 @@ import type {
   EditorSurfaceMode,
   InteractionMode,
   SuggestedEditCapture,
+  SuggestionTarget,
   TeffEditor,
 } from "../editor/editor";
-import { decodeUtf8, encodeUtf8, type ByteRange } from "../editor/offsets";
+import { decodeUtf8, encodeUtf8, isProposalApplied, type ByteRange } from "../editor/offsets";
 import type { OutlineHeading } from "../editor/rendered";
+import { messages, notificationIds } from "../ui/conversation";
 import {
   dirname,
   joinRepoFilePath,
@@ -47,7 +50,8 @@ import {
 
 export type ThemePreference = "system" | "light" | "dark";
 export type SidebarTab = "files" | "outline";
-export type MarginFilter = "open" | "attention" | "resolved" | "all";
+export type MarginFilter = "open" | "mine" | "resolved" | "all" | "unread";
+type CommentDisplay = "expanded" | "minimized" | "hidden";
 export type SaveState = "saved" | "dirty" | "saving" | "error";
 
 export interface ToastItem {
@@ -56,18 +60,24 @@ export interface ToastItem {
   message: string;
 }
 
-export interface DraftComment {
+interface DraftComment {
   range: ByteRange;
   excerpt: string;
+  body: string;
+  text: string;
 }
 
-export interface DraftSuggestion {
-  range: ByteRange;
-  originalText: string;
-  replacement: string;
-  reason: string;
-  comment: string;
-  source: "inline" | "popover";
+interface DraftSuggestion extends SuggestedEditCapture {
+  target: SuggestionTarget;
+  body: string;
+  actor: string;
+}
+
+interface BulkReview {
+  body: string;
+  token: string;
+  steps: ReviewStep[];
+  choice: "accept" | "reject";
 }
 
 export interface PendingSemanticConflict {
@@ -101,6 +111,20 @@ function excerptForRange(body: string, range: ByteRange): string {
   } catch {
     return "";
   }
+}
+
+export function needsAttention(d: DiscussionView): boolean {
+  return !d.synced || d.health !== "clean" || d.conflict !== null ||
+    d.opaque_quarantined || d.proposals.some((p) => p.verdict === "opposed");
+}
+
+export function canResolve(body: string, d: DiscussionView): boolean {
+  return d.thread_status !== "resolved" &&
+    !d.proposals.some((p) =>
+      !p.superseded && p.version.occurrence === d.occurrence &&
+      (p.verdict === "pending" ||
+        (p.verdict === "accepted" && !isProposalApplied(body, d, p))),
+    );
 }
 
 export class TeffStore {
@@ -143,11 +167,24 @@ export class TeffStore {
   unresolvedProposalIds = $state<Set<string>>(new Set());
 
   // Review & Margin state
-  marginOpen = $state(true);
-  marginFilter = $state<MarginFilter>("open");
+  commentDisplay = $state<CommentDisplay>("expanded");
+  historyOpen = $state(false);
+  historyQuery = $state("");
+  marginFilter = $state<MarginFilter>("all");
+  private choice = $state<Record<string, string>>({});
+  private readEvents = $state<string[]>([]);
+  private readKey = "";
+  bulkReview = $state.raw<BulkReview | null>(null);
   selectedDiscussionId = $state<string | null>(null);
   draftComment = $state<DraftComment | null>(null);
-  draftSuggestion = $state<DraftSuggestion | null>(null);
+  draftSuggestion = $state.raw<DraftSuggestion | null>(null);
+  private suggestTimer: ReturnType<typeof setTimeout> | null = null;
+  private unsaved = new Map<SuggestionTarget, DraftSuggestion>();
+  suggestionError = $state(false);
+  suggestionDirty = $state(false);
+  focusReplyId = $state<string | null>(null);
+  replyDrafts = $state<Record<string, string>>({});
+  commentFocus = $state(false);
   reattachingDiscussionId = $state<string | null>(null);
 
   // Actor & Settings
@@ -235,22 +272,95 @@ export class TeffStore {
     return parts[parts.length - 1] ?? normalized;
   }
 
-  get openDiscussionCount(): number {
-    if (this.view === null) return 0;
-    return this.view.discussions.filter((d) => d.thread_status !== "resolved")
-      .length;
+  discussions = $derived.by(() => (this.view?.discussions ?? []).filter((d) =>
+    !d.opaque_quarantined && d.health !== "bad" &&
+    (d.proposals.some((p) => p.verdict !== "withdrawn") || messages(d).length > 0),
+  ));
+
+  openThreads = $derived(this.discussions.filter((d) => d.thread_status !== "resolved"));
+  openDiscussionCount = $derived(this.openThreads.length);
+  pendingCount = $derived(this.openThreads.reduce((count, d) =>
+    count + this.proposalChoices(d).filter((p) => p.verdict === "pending" || p.verdict === "accepted").length, 0));
+
+  people = $derived.by(() => {
+    const names = new Set([this.effectiveActor]);
+    for (const d of this.discussions) {
+      for (const event of d.events) if (event.actor) names.add(event.actor);
+    }
+    return [...names].sort();
+  });
+
+  private notificationKey(): string {
+    return `teff.read:${JSON.stringify([this.documentPath, this.effectiveActor])}`;
   }
 
-  get attentionDiscussionCount(): number {
-    if (this.view === null) return 0;
-    return this.view.discussions.filter(
-      (d) =>
-        !d.synced ||
-        d.health !== "clean" ||
-        d.conflict !== null ||
-        d.opaque_quarantined ||
-        d.proposals.some((p) => p.verdict === "opposed"),
-    ).length;
+  private loadReadEvents(): void {
+    this.readKey = this.notificationKey();
+    try {
+      const loaded: unknown = JSON.parse(readStorage(this.readKey, "[]"));
+      this.readEvents = Array.isArray(loaded) ? loaded.filter((id) => typeof id === "string") : [];
+    } catch {
+      this.readEvents = [];
+    }
+  }
+
+  unread = $derived.by(() => {
+    const read = new Set(this.readEvents);
+    const unread = new Map<string, string[]>();
+    for (const thread of this.discussions) {
+      const ids = notificationIds(thread, this.effectiveActor).filter((id) => !read.has(id));
+      if (ids.length) unread.set(thread.id, ids);
+    }
+    return unread;
+  });
+
+  private markRead(id: string): void {
+    const ids = this.unread.get(id);
+    if (!ids) return;
+    this.readEvents = [...this.readEvents, ...ids];
+    writeStorage(this.readKey, JSON.stringify(this.readEvents));
+  }
+
+  proposalChoices(d: DiscussionView): ProposalView[] {
+    const body = this.view?.body ?? "";
+    return d.proposals.filter((p) =>
+      !p.superseded && p.verdict !== "withdrawn" &&
+      (d.thread_status === "resolved" || (p.version.occurrence === d.occurrence &&
+        (p.verdict === "pending" || p.verdict === "opposed" ||
+          (p.verdict === "accepted" && !isProposalApplied(body, d, p))))));
+  }
+
+  activeProposal(d: DiscussionView): ProposalView | null {
+    const choices = this.proposalChoices(d);
+    return choices.find((p) => p.version.id === this.choice[d.id]) ?? choices[0] ?? null;
+  }
+
+  selectProposal(id: string, version: string): void {
+    this.choice[id] = version;
+    this.selectDiscussion(id);
+  }
+
+  private get annotatedView(): DocumentView | null {
+    if (!this.view || this.commentDisplay === "hidden") return null;
+    const discussions = this.discussions.map((d) => {
+      if (!d.proposals.length) return d;
+      const proposal = this.activeProposal(d);
+      return { ...d, proposals: proposal ? [proposal] : [] };
+    });
+    return { ...this.view, discussions };
+  }
+
+  displayComments(mode: CommentDisplay): void {
+    this.commentDisplay = mode;
+    this.historyOpen = false;
+    this.selectDiscussion(null);
+  }
+
+  showHistory(filter: MarginFilter = "all"): void {
+    this.historyOpen = true;
+    this.historyQuery = "";
+    this.marginFilter = filter;
+    this.selectDiscussion(null);
   }
 
   get needsRecovery(): boolean {
@@ -277,14 +387,9 @@ export class TeffStore {
       editor.setEditable(!this.view.ambiguous);
       editor.setInteractionMode(this.interactionMode);
       const unresolved = editor.updateDecorations(
-        this.view,
+        this.annotatedView,
         this.selectedDiscussionId,
-        this.draftSuggestion
-          ? {
-              range: this.draftSuggestion.range,
-              replacement: this.draftSuggestion.replacement,
-            }
-          : null,
+        this.draftSuggestion,
       );
       this.unresolvedDiscussionIds = new Set(unresolved.discussions);
       this.unresolvedProposalIds = new Set(unresolved.proposals);
@@ -338,6 +443,7 @@ export class TeffStore {
   }
 
   destroy(): void {
+    this.stopSuggestionTimer();
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -363,6 +469,7 @@ export class TeffStore {
   setActor(name: string, explicit = true): void {
     this.actor = name;
     this.actorExplicit = explicit;
+    this.loadReadEvents();
     writeStorage("teff.actor", name);
     writeStorage("teff.actorExplicit", String(explicit));
   }
@@ -375,6 +482,7 @@ export class TeffStore {
       this.gitIdentity = identity;
       if (!this.actorExplicit && identity.name && identity.name.trim().length > 0) {
         this.actor = identity.name.trim();
+        if (this.documentPath && this.readKey !== this.notificationKey()) this.loadReadEvents();
         writeStorage("teff.actor", this.actor);
       }
     } catch {
@@ -477,7 +585,7 @@ export class TeffStore {
     }
     const target = `${normalizePath(base).replace(/\/+$/, "")}/${clean}`;
     try {
-      await this.flushDirectEdits();
+      if (!(await this.flushDocument())) return false;
       const created = await this.backend.createDocument(target);
       await this.refreshWorkspace();
       await this.applyLoadedView(created, true);
@@ -529,7 +637,7 @@ export class TeffStore {
     }
     try {
       if (normalizePath(this.documentPath) === normalizePath(fromPath)) {
-        await this.flushDirectEdits();
+        if (!(await this.flushDocument())) return false;
       }
       const moved = await this.backend.renameDocument(fromPath, target);
       await this.refreshWorkspace();
@@ -548,8 +656,29 @@ export class TeffStore {
     next: DocumentView,
     syncEditorBody: boolean,
   ): Promise<void> {
+    const changedFile = this.documentPath !== next.path;
+    if (changedFile) {
+      this.replyDrafts = {};
+      this.draftComment = null;
+      this.choice = {};
+      this.historyOpen = false;
+      this.reattachingDiscussionId = null;
+      this.bulkReview = null;
+    } else if (syncEditorBody) {
+      this.trackComment(next.body);
+    }
+    // The first native footnote can introduce a trailing blank separator.
+    // It changes no review offsets and must not break an ongoing suggestion.
+    const separator = !changedFile && this.view?.discussions.length === 0 &&
+      next.discussions.length > 0 && next.body !== this.confirmedBody &&
+      next.body === this.confirmedBody.padEnd(this.confirmedBody.length +
+        (this.confirmedBody.endsWith("\n") ? 1 : 2), "\n");
+    if (changedFile || (syncEditorBody && this.confirmedBody !== next.body && !separator)) {
+      this.editor?.resetHistory();
+    }
     this.documentPath = next.path;
     this.view = next;
+    if (this.readKey !== this.notificationKey()) this.loadReadEvents();
     this.confirmedBody = next.body;
     this.saveState = "saved";
     this.externalChangeDetected = false;
@@ -557,7 +686,8 @@ export class TeffStore {
 
     if (
       this.selectedDiscussionId !== null &&
-      !next.discussions.some((d) => d.id === this.selectedDiscussionId)
+      !this.discussions.some((d) =>
+        d.id === this.selectedDiscussionId && (this.historyOpen || d.thread_status !== "resolved"))
     ) {
       this.selectedDiscussionId = null;
     }
@@ -568,23 +698,14 @@ export class TeffStore {
       }
       this.editor.setEditable(!next.ambiguous);
       const unresolved = this.editor.updateDecorations(
-        next,
+        this.annotatedView,
         this.selectedDiscussionId,
-        this.draftSuggestion
-          ? {
-              range: this.draftSuggestion.range,
-              replacement: this.draftSuggestion.replacement,
-            }
-          : null,
+        this.draftSuggestion,
       );
       this.unresolvedDiscussionIds = new Set(unresolved.discussions);
       this.unresolvedProposalIds = new Set(unresolved.proposals);
       this.outline = this.editor.getOutline();
       this.formatState = this.editor.getFormatState();
-    }
-
-    if (next.discussions.some((d) => d.thread_status !== "resolved")) {
-      this.marginOpen = true;
     }
 
     void this.backend
@@ -595,7 +716,7 @@ export class TeffStore {
   async openDocument(path: string, quiet = false): Promise<boolean> {
     const trimmed = path.trim();
     if (trimmed.length === 0) return false;
-    await this.flushDirectEdits();
+    if (!(await this.flushDocument())) return false;
     const gen = ++this.generation;
     this.cancelDebounce();
     this.draftComment = null;
@@ -613,9 +734,6 @@ export class TeffStore {
     try {
       const loaded = await this.backend.openDocument(trimmed);
       if (gen !== this.generation) return false;
-      this.marginOpen = loaded.discussions.some(
-        (d) => d.thread_status !== "resolved",
-      );
       await this.applyLoadedView(loaded, true);
       await this.detectRepoForDocument(loaded.path);
       if (!quiet) {
@@ -636,10 +754,8 @@ export class TeffStore {
   }
 
   async reloadDocument(quiet = false): Promise<boolean> {
-    if (this.documentPath.length === 0) return false;
+    if (this.documentPath.length === 0 || !(await this.flushDocument())) return false;
     this.cancelDebounce();
-    this.draftSuggestion = null;
-    this.editor?.setDraftSuggestion(null);
     const gen = ++this.generation;
     this.busy = true;
     this.busyLabel = "Reloading...";
@@ -675,7 +791,7 @@ export class TeffStore {
     if (token === this.view.content_token) return;
     if (this.busy || this.saveState === "saving") return;
 
-    if (this.saveState === "dirty") {
+    if (this.saveState === "dirty" || this.draftSuggestion !== null) {
       this.externalChangeDetected = true;
       return;
     }
@@ -716,8 +832,26 @@ export class TeffStore {
     }
   }
 
+  private trackComment(body: string): void {
+    const draft = this.draftComment;
+    if (!draft || draft.body === body) return;
+    const [edit] = computeBodyEdits(draft.body, body);
+    if (!edit) return;
+    const { start, end } = draft.range;
+    if (edit.end <= start) {
+      const shift = edit.replacement.length - (edit.end - edit.start);
+      draft.range = { start: start + shift, end: end + shift };
+    } else if (edit.start < end) {
+      // Wait for the author to confirm the changed passage.
+      return;
+    }
+    draft.body = body;
+    draft.excerpt = excerptForRange(body, draft.range);
+  }
+
   handleEditorBodyChanged(): void {
     if (this.view === null) return;
+    if (this.draftComment && this.editor) this.trackComment(this.editor.getBody());
     this.saveState = "dirty";
     this.cancelDebounce();
     this.debounceTimer = setTimeout(() => {
@@ -772,12 +906,13 @@ export class TeffStore {
         { edits },
       );
       if (gen !== this.generation) return false;
+      this.trackComment(next.body);
       this.view = next;
       this.confirmedBody = next.body;
       this.saveState =
         editor.getBody() === next.body ? "saved" : "dirty";
       const unresolved = editor.updateDecorations(
-        next,
+        this.annotatedView,
         this.selectedDiscussionId,
       );
       this.unresolvedDiscussionIds = new Set(unresolved.discussions);
@@ -816,6 +951,19 @@ export class TeffStore {
     return this.editor.getBody() === this.confirmedBody;
   }
 
+  async flushDocument(): Promise<boolean> {
+    this.editor?.commitInlineSuggestDraft();
+    if (this.draftSuggestion) await this.commitInlineSuggestion();
+    await this.actionQueue;
+    if (this.unsaved.size) {
+      for (const pending of [...this.unsaved.values()]) {
+        if (!(await this.saveSuggestion(pending))) return false;
+      }
+    }
+    if (this.unsaved.size || this.draftSuggestion) return false;
+    return this.flushDirectEdits();
+  }
+
   // Surface & interaction modes
   setSurfaceMode(mode: EditorSurfaceMode): void {
     if (this.surfaceMode === mode) return;
@@ -839,110 +987,98 @@ export class TeffStore {
     if (mode === "suggesting" && prev !== "suggesting") {
       void this.flushDirectEdits();
     }
-    if (mode !== "suggesting" && this.draftSuggestion?.source === "popover") {
-      this.cancelDraftSuggestion();
-    }
     if (mode === "editing" || mode === "suggesting") {
       this.editor?.focus();
     }
   }
 
   // Review drafts & actions
-  startDraftComment(range?: ByteRange | null): void {
-    const target = range ?? this.selection;
-    if (this.view === null || target === null || target.end <= target.start) {
-      this.pushToast("info", "Select text in the document to add a comment.");
+  startDraftComment(): void {
+    if (!this.view || this.view.ambiguous || this.interactionMode === "viewing") return;
+    const active = this.draftSuggestion;
+    if (active) {
+      this.editor?.commitInlineSuggestDraft();
+      void this.commitInlineSuggestion().then((ok) => {
+        if (!ok) return;
+        const id = active.target.discussionId;
+        if (id) {
+          this.selectDiscussion(id, false);
+          this.focusReplyId = id;
+        }
+      });
       return;
     }
-    this.draftSuggestion = null;
-    this.editor?.setDraftSuggestion(null);
+    const target = this.editor ? this.editor.getSelectionRange() : this.selection;
+    if (!target) {
+      this.pushToast("info", "Place the cursor in the document to add a comment.");
+      return;
+    }
+    const body = this.editor?.getBody() ?? this.view.body;
     this.draftComment = {
-      range: target,
-      excerpt: excerptForRange(this.view.body, target),
+      range: target, excerpt: excerptForRange(body, target), body, text: this.draftComment?.text ?? "",
     };
-    this.marginOpen = true;
-    this.selectedDiscussionId = null;
+    this.displayComments("expanded");
+    this.commentFocus = true;
   }
 
   cancelDraftComment(): void {
     this.draftComment = null;
+    this.editor?.focus();
   }
 
-  startDraftSuggestion(
-    capture?: SuggestedEditCapture | null,
-    source: "inline" | "popover" = "popover",
-  ): void {
-    if (this.view === null) return;
-    this.draftComment = null;
-    if (capture) {
-      const keepReason =
-        this.draftSuggestion?.source === "inline"
-          ? this.draftSuggestion.reason
-          : "";
-      const keepComment =
-        this.draftSuggestion?.source === "inline"
-          ? this.draftSuggestion.comment
-          : "";
-      this.draftSuggestion = {
-        range: capture.range,
-        originalText: capture.originalText,
-        replacement: capture.replacement,
-        reason: keepReason,
-        comment: keepComment,
-        source,
-      };
-    } else {
-      const target = this.selection;
-      if (target === null) {
-        this.pushToast("info", "Select text or place the cursor to suggest an edit.");
-        return;
-      }
-      const original = excerptForRange(this.view.body, target);
-      this.draftSuggestion = {
-        range: target,
-        originalText: original,
-        replacement: original,
-        reason: "",
-        comment: "",
-        source: "popover",
-      };
-    }
-    if (source === "popover") {
-      this.editor?.setDraftSuggestion({
-        range: this.draftSuggestion.range,
-        replacement: this.draftSuggestion.replacement,
-      });
-    }
-    this.marginOpen = true;
-    this.selectedDiscussionId = null;
+  private stopSuggestionTimer(): void {
+    if (this.suggestTimer !== null) clearTimeout(this.suggestTimer);
+    this.suggestTimer = null;
   }
 
-  updateDraftSuggestionPreview(replacement: string): void {
-    if (this.draftSuggestion === null) return;
-    this.draftSuggestion = {
-      ...this.draftSuggestion,
-      replacement,
+  startDraftSuggestion(capture: SuggestedEditCapture): void {
+    if (!this.view) return;
+    const draft: DraftSuggestion = {
+      ...capture,
+      target: capture.target ?? {},
+      body: this.editor?.getBody() ?? this.view.body,
+      actor: this.effectiveActor,
     };
-    this.editor?.syncInlineSuggestDraft(replacement);
+    this.draftSuggestion = draft;
+    if (this.commentDisplay === "hidden") this.displayComments("expanded");
+    if (this.selectedDiscussionId !== (draft.target.discussionId ?? null)) {
+      this.selectDiscussion(draft.target.discussionId ?? null, false);
+    }
+    this.stopSuggestionTimer();
+    this.suggestionDirty = draft.replacement !== (draft.target.saved ?? draft.originalText) || !!draft.target.writing;
+    if (this.suggestionDirty) {
+      this.suggestTimer = setTimeout(() => {
+        this.suggestTimer = null;
+        void this.saveSuggestion(draft);
+      }, 450);
+    }
   }
 
-  async commitInlineSuggestion(capture: SuggestedEditCapture): Promise<boolean> {
-    const reason = this.draftSuggestion?.reason ?? "";
-    const comment = this.draftSuggestion?.comment ?? "";
-    this.draftSuggestion = {
-      range: capture.range,
-      originalText: capture.originalText,
-      replacement: capture.replacement,
-      reason,
-      comment,
-      source: "inline",
-    };
-    return this.submitSuggestion(capture.replacement, reason, comment);
+  editOwnSuggestion(id: string, versionId: string, offset: number): boolean {
+    const d = this.discussions.find((d) => d.id === id);
+    if (!d || d.thread_status === "resolved" || needsAttention(d)) return false;
+    const p = this.activeProposal(d);
+    if (!p || p.version.id !== versionId || p.verdict !== "pending" ||
+        !d.events.some((e) => e.kind === "propose" && e.version?.id === versionId &&
+          e.actor === this.effectiveActor)) return false;
+    this.editSuggestion(d, p, offset);
+    return true;
   }
 
-  cancelDraftSuggestion(): void {
-    this.draftSuggestion = null;
-    this.editor?.setDraftSuggestion(null);
+  editSuggestion(d: DiscussionView, proposal?: ProposalView, offset?: number): void {
+    if (!this.view || !this.editor || this.interactionMode === "viewing" || needsAttention(d)) return;
+    this.setInteractionMode("suggesting");
+    this.selectDiscussion(d.id);
+    const end = d.anchor.marker_endpoint;
+    const range = { start: end - d.anchor.byte_length, end };
+    const originalText = excerptForRange(this.view.body, range);
+    const replacement = proposal?.version.effect ?? originalText;
+    const target: SuggestionTarget = { discussionId: d.id, saved: replacement, range };
+    if (proposal && d.events.some((e) => e.kind === "propose" &&
+        e.version?.id === proposal.version.id && e.actor === this.effectiveActor)) {
+      target.versionId = proposal.version.id;
+    }
+    this.editor.editProposal({ range, originalText, replacement, target }, offset ?? replacement.length);
   }
 
   private runDocumentAction(
@@ -950,14 +1086,19 @@ export class TeffStore {
     action: (current: DocumentView) => Promise<DocumentView>,
     successToast?: string,
   ): Promise<DocumentView | null> {
+    const generation = this.generation;
     const run = async (): Promise<DocumentView | null> => {
       const flushed = await this.flushDirectEdits();
-      if (!flushed || this.view === null) return null;
+      if (!flushed || this.view === null || generation !== this.generation) return null;
       this.busy = true;
       this.busyLabel = label;
       try {
-        const next = await action(this.view);
-        await this.applyLoadedView(next, true);
+        const before = this.view;
+        const next = await action(before);
+        if (generation !== this.generation) return null;
+        // A metadata-only write must not replace typing that arrived during IPC.
+        await this.applyLoadedView(next, before.body !== next.body);
+        if (this.editor && this.editor.getBody() !== next.body) this.saveState = "dirty";
         void this.refreshWorkspace();
         if (this.repoPath.length > 0) {
           void this.refreshGitStatusInternal(this.repoPath);
@@ -982,86 +1123,151 @@ export class TeffStore {
     return chained;
   }
 
-  async submitComment(text: string): Promise<boolean> {
-    const draft = this.draftComment;
-    if (draft === null || text.trim().length === 0) return false;
-    const prevIds = new Set((this.view?.discussions ?? []).map((d) => d.id));
-    const next = await this.runDocumentAction(
-      "Adding comment...",
-      (current) =>
-        this.backend.addComment(current.path, current.content_token, {
-          actor: this.effectiveActor,
-          start: draft.range.start,
-          end: draft.range.end,
-          text: text.trim(),
-        }),
-    );
-    if (next === null) return false;
-    this.draftComment = null;
-    const created = next.discussions.find((d) => !prevIds.has(d.id));
+  private async createThread(
+    label: string,
+    body: string,
+    create: (view: DocumentView) => Promise<DocumentView>,
+  ): Promise<boolean> {
+    let created: DiscussionView | undefined;
+    const next = await this.runDocumentAction(label, async (current) => {
+      if (current.body !== body) {
+        throw new Error("The document changed. Select the target again before posting.");
+      }
+      const result = await create(current);
+      const previous = new Set(current.discussions.map((d) => d.id));
+      created = result.discussions.find((d) => !previous.has(d.id));
+      return result;
+    });
+    if (!next) return false;
     if (created) this.selectDiscussion(created.id, false);
-    this.editor?.focus();
     return true;
   }
 
-  async submitSuggestion(
-    replacement: string,
-    reason: string,
-    comment: string,
-  ): Promise<boolean> {
-    const draft = this.draftSuggestion;
-    if (draft === null) return false;
-    if (replacement === draft.originalText) {
-      if (this.draftSuggestion === draft) {
-        this.cancelDraftSuggestion();
-      }
-      return false;
-    }
-    const prevIds = new Set((this.view?.discussions ?? []).map((d) => d.id));
-    if (this.draftSuggestion === draft) {
-      this.draftSuggestion = null;
-      this.editor?.setDraftSuggestion(null);
-    }
-    const next = await this.runDocumentAction(
-      "Creating suggestion...",
-      (current) =>
-        this.backend.addSuggestion(current.path, current.content_token, {
-          actor: this.effectiveActor,
-          start: draft.range.start,
-          end: draft.range.end,
-          replacement,
-          reason: reason.trim(),
-          comment: comment.trim().length > 0 ? comment.trim() : null,
-        }),
+  async submitComment(): Promise<boolean> {
+    const draft = this.draftComment;
+    if (!draft || !draft.text.trim()) return false;
+    const ok = await this.createThread("Adding comment...", draft.body, (current) =>
+      this.backend.addComment(current.path, current.content_token, {
+        actor: this.effectiveActor,
+        ...draft.range,
+        text: draft.text.trim(),
+      }),
     );
-    if (next === null) return false;
-    const created = next.discussions.find((d) => !prevIds.has(d.id));
-    if (created) this.selectDiscussion(created.id, false);
-    this.editor?.focus();
-    return true;
+    if (ok && this.draftComment === draft) {
+      this.draftComment = null;
+      this.editor?.collapseSelection();
+      this.editor?.focus();
+    }
+    return ok;
+  }
+
+  async commitInlineSuggestion(): Promise<boolean> {
+    const draft = this.draftSuggestion;
+    if (!draft) return true;
+    this.stopSuggestionTimer();
+    this.draftSuggestion = null;
+    this.editor?.setDraftSuggestion(null);
+    return this.saveSuggestion(draft);
+  }
+
+  private async saveSuggestion(draft: DraftSuggestion): Promise<boolean> {
+    const { target, replacement, actor, originalText } = draft;
+    if (!target.writing && replacement === (target.saved ?? originalText)) return true;
+    if (this.unsaved.get(target) === draft && target.writing) {
+      await this.actionQueue;
+      return !this.unsaved.has(target);
+    }
+    this.unsaved.set(target, draft);
+    target.writing = true;
+    target.range ??= draft.range;
+    const next = await this.runDocumentAction("Saving suggestion...", async (view) => {
+      if (draft.body !== view.body &&
+          !(view.body.startsWith(draft.body) && /^\n{1,2}$/.test(view.body.slice(draft.body.length)))) {
+        throw new Error("The document changed. Check the suggested text.");
+      }
+      if (replacement === (target.saved ?? originalText)) return view;
+      const id = target.discussionId;
+      let saved: DocumentView;
+      const old = id ? view.discussions.find((d) => d.id === id) : undefined;
+      if (id && target.versionId) {
+        const base = { discussion_id: id, version_id: target.versionId };
+        const step: ReviewStep = replacement === originalText
+          ? { ...base, kind: "withdraw" }
+          : { ...base, kind: "revise", replacement };
+        saved = await this.backend.review(view.path, view.content_token, { actor, steps: [step], preview: false });
+      } else if (id) {
+        if (replacement === originalText) return view;
+        saved = await this.backend.suggest(view.path, view.content_token, {
+          actor, discussion_id: id, replacement, reason: "",
+        });
+      } else {
+        saved = await this.backend.addSuggestion(view.path, view.content_token, {
+          actor, ...draft.range, replacement, reason: "", comment: null,
+        });
+      }
+      if (replacement === originalText) {
+        delete target.discussionId;
+        delete target.versionId;
+      } else {
+        const thread = id ? saved.discussions.find((d) => d.id === id)
+          : saved.discussions.find((d) => !view.discussions.some((p) => p.id === d.id));
+        const latest = thread?.proposals.find((p) => p.verdict === "pending" &&
+          !old?.proposals.some((previous) => previous.version.id === p.version.id));
+        if (!thread || !latest) throw new Error("The saved suggestion was not found. Reload this file.");
+        target.discussionId = thread.id;
+        target.versionId = latest.version.id;
+        this.choice[thread.id] = latest.version.id;
+      }
+      target.saved = replacement;
+      return saved;
+    });
+    if (this.unsaved.get(target) === draft) {
+      target.writing = false;
+      if (next) this.unsaved.delete(target);
+    }
+    this.suggestionError = [...this.unsaved.keys()].some((t) => !t.writing);
+    if (this.draftSuggestion === draft || !this.draftSuggestion) this.suggestionDirty = false;
+    if (next && target.discussionId && this.draftSuggestion?.target === target) {
+      this.selectedDiscussionId = target.discussionId;
+      if (this.view) {
+        this.editor?.updateDecorations(this.annotatedView, this.selectedDiscussionId, this.draftSuggestion);
+      }
+    }
+    return next !== null;
+  }
+
+  async retrySuggestions(): Promise<void> {
+    for (const draft of [...this.unsaved.values()]) {
+      if (!(await this.saveSuggestion(draft))) break;
+    }
+  }
+
+  async suggestOnAnchor(d: DiscussionView): Promise<void> {
+    if (!(await this.flushDocument()) || !this.editor || this.view === null) return;
+    this.setInteractionMode("suggesting");
+    this.selectDiscussion(d.id);
+    const end = d.anchor.marker_endpoint;
+    this.editor.selectByteRange({ start: end - d.anchor.byte_length, end });
+    this.editor.focus();
+    this.pushToast("info", "Type the new wording. This starts a new suggestion conversation.");
   }
 
   async replyToDiscussion(discussionId: string, body: string): Promise<boolean> {
-    const trimmed = body.trim();
-    if (trimmed.length === 0) return false;
     const discussion = this.view?.discussions.find((d) => d.id === discussionId);
-    const isResolved = discussion?.thread_status === "resolved";
+    const reopen = discussion?.thread_status === "resolved";
+    if (!reopen && !body.trim()) return false;
+    const request = { actor: this.effectiveActor, discussion_id: discussionId, body: body.trim() };
     const next = await this.runDocumentAction(
-      isResolved ? "Reopening thread..." : "Sending reply...",
-      (current) =>
-        isResolved
-          ? this.backend.reopen(current.path, current.content_token, {
-              actor: this.effectiveActor,
-              discussion_id: discussionId,
-              body: trimmed,
-            })
-          : this.backend.reply(current.path, current.content_token, {
-              actor: this.effectiveActor,
-              discussion_id: discussionId,
-              body: trimmed,
-            }),
+      reopen ? "Reopening thread..." : "Sending reply...",
+      (current) => reopen
+        ? this.backend.reopen(current.path, current.content_token, request)
+        : this.backend.reply(current.path, current.content_token, request),
     );
-    return next !== null;
+    if (!next) return false;
+    if (body.trim()) delete this.replyDrafts[discussionId];
+    if (reopen) this.historyOpen = false;
+    this.selectDiscussion(discussionId, false);
+    return true;
   }
 
   async resolveDiscussion(discussionId: string): Promise<boolean> {
@@ -1078,174 +1284,85 @@ export class TeffStore {
     return next !== null;
   }
 
-  async addProposalRevision(
-    discussionId: string,
-    replacement: string,
-    reason: string,
+  async messageAction(
+    discussionId: string, eventId: string,
+    kind: "edit" | "delete" | "react" | "assign", value: string,
   ): Promise<boolean> {
-    const next = await this.runDocumentAction(
-      "Adding suggestion revision...",
-      (current) =>
-        this.backend.suggest(current.path, current.content_token, {
-          actor: this.effectiveActor,
-          discussion_id: discussionId,
-          replacement,
-          reason: reason.trim(),
-        }),
-      "Proposed revised edit",
-    );
+    return this.review([{ discussion_id: discussionId, event_id: eventId, kind, value }]);
+  }
+
+  private async review(steps: ReviewStep[], token?: string): Promise<boolean> {
+    if (this.interactionMode === "viewing" || !steps.length) return false;
+    const next = await this.runDocumentAction("Saving...", (view) => {
+      if (token && token !== view.content_token) throw new Error("The document changed. Preview the changes again.");
+      return this.backend.review(view.path, view.content_token, {
+        actor: this.effectiveActor, steps, preview: false,
+      });
+    });
     return next !== null;
   }
 
-  /**
-   * Google Docs-style 1-click Accept: records `decide(accept)` and immediately
-   * applies the accepted effect when the target is synced and conflict-free.
-   */
-  async acceptAndApplySuggestion(
-    discussion: DiscussionView,
-    versionId: string,
-  ): Promise<boolean> {
-    const seenVersions = discussion.proposals
-      .filter((p) => p.version.id !== versionId)
-      .map((p) => p.version.id);
-    if (this.busy) return false;
-    const flushed = await this.flushDirectEdits();
-    if (!flushed || this.view === null) return false;
+  async decideProposal(d: DiscussionView, id: string, decision: "accept" | "reject"): Promise<boolean> {
+    if (!(await this.flushDocument())) return false;
+    const current = this.view?.discussions.find((t) => t.id === d.id);
+    if (!current) return false;
+    const target = this.proposalChoices(current).find((p) => p.version.id === id);
+    if (!target) {
+      this.pushToast("info", "The suggestion changed. Review the latest text.");
+      return false;
+    }
+    const kind = decision === "accept" && target.verdict === "accepted" ? "apply" : decision;
+    const ok = await this.review([{ discussion_id: d.id, version_id: id, kind }]);
+    if (ok) this.editor?.focus();
+    return ok;
+  }
 
-    this.busy = true;
-    this.busyLabel = "Accepting suggestion...";
-    try {
-      const afterDecide = await this.backend.decide(
-        this.view.path,
-        this.view.content_token,
-        {
-          actor: this.effectiveActor,
-          discussion_id: discussion.id,
-          version_id: versionId,
-          decision: "accept",
-          seen_versions: seenVersions,
-        },
-      );
-      const updated = afterDecide.discussions.find(
-        (d) => d.id === discussion.id,
-      );
-      const canApply =
-        updated !== undefined &&
-        updated.synced &&
-        updated.health === "clean" &&
-        updated.conflict === null &&
-        updated.proposals.some((p) => p.verdict === "accepted") &&
-        !updated.proposals.some((p) => p.verdict === "opposed");
-
-      if (canApply) {
-        try {
-          let finalView = await this.backend.applyAccepted(
-            afterDecide.path,
-            afterDecide.content_token,
-            { discussion_id: discussion.id },
-          );
-          try {
-            finalView = await this.backend.resolve(
-              finalView.path,
-              finalView.content_token,
-              {
-                actor: this.effectiveActor,
-                discussion_id: discussion.id,
-              },
-            );
-          } catch {
-            // Keep the applied view even if resolving fails.
-          }
-          await this.applyLoadedView(finalView, true);
-          void this.refreshWorkspace();
-          if (this.repoPath.length > 0) {
-            void this.refreshGitStatusInternal(this.repoPath);
-          }
-          this.editor?.focus();
-          this.pushToast("success", "Suggestion accepted and applied", 2400);
-          return true;
-        } catch (applyErr) {
-          // Decision succeeded even if apply was refused (e.g. partial overlap).
-          await this.applyLoadedView(afterDecide, true);
-          this.editor?.focus();
-          this.showError(applyErr, "Approved, but could not apply automatically");
-          return false;
-        }
+  async previewAll(choice: "accept" | "reject"): Promise<boolean> {
+    if (!(await this.flushDocument()) || !this.view || this.interactionMode === "viewing") return false;
+    const view = this.view;
+    const steps: ReviewStep[] = [];
+    for (const d of [...this.openThreads].sort((a, b) => b.anchor.marker_endpoint - a.anchor.marker_endpoint)) {
+      const options = this.proposalChoices(d);
+      if (choice === "accept" && options.length &&
+          (options.length > 1 || needsAttention(d))) {
+        this.selectDiscussion(d.id);
+        this.pushToast("info", "Choose which change to keep here before accepting all suggestions.");
+        return false;
       }
-
-      await this.applyLoadedView(afterDecide, true);
-      this.editor?.focus();
-      this.pushToast("info", "Approval recorded (cannot auto-apply yet)", 3200);
+      for (const p of options) {
+        if (p.verdict !== "pending" && !(choice === "accept" && p.verdict === "accepted")) continue;
+        steps.push({
+          kind: p.verdict === "accepted" ? "apply" : choice,
+          discussion_id: d.id, version_id: p.version.id,
+        });
+      }
+    }
+    if (!steps.length) {
+      this.pushToast("info", "No pending suggestions.");
+      return false;
+    }
+    try {
+      const result = await this.backend.review(view.path, view.content_token, {
+        actor: this.effectiveActor, steps, preview: true,
+      });
+      if (this.view !== view) return false;
+      this.bulkReview = { body: result.body, token: view.content_token, steps, choice };
       return true;
     } catch (error) {
-      this.showError(error);
+      this.showError(error, "Could not preview changes");
       return false;
-    } finally {
-      this.busy = false;
-      this.busyLabel = "";
     }
   }
 
-  async decideProposal(
-    discussion: DiscussionView,
-    versionId: string,
-    decision: DecisionChoice,
-  ): Promise<boolean> {
-    const seenVersions = discussion.proposals
-      .filter((p) => p.version.id !== versionId)
-      .map((p) => p.version.id);
-    const labels: Record<DecisionChoice, string> = {
-      accept: "Suggestion approved",
-      reject: "Suggestion rejected",
-      withdraw: "Suggestion withdrawn",
-    };
-    const next = await this.runDocumentAction(
-      "Recording decision...",
-      async (current) => {
-        const afterDecide = await this.backend.decide(
-          current.path,
-          current.content_token,
-          {
-            actor: this.effectiveActor,
-            discussion_id: discussion.id,
-            version_id: versionId,
-            decision,
-            seen_versions: seenVersions,
-          },
-        );
-        if (decision === "reject") {
-          try {
-            return await this.backend.resolve(
-              afterDecide.path,
-              afterDecide.content_token,
-              {
-                actor: this.effectiveActor,
-                discussion_id: discussion.id,
-              },
-            );
-          } catch {
-            return afterDecide;
-          }
-        }
-        return afterDecide;
-      },
-      labels[decision],
-    );
-    if (next !== null) this.editor?.focus();
-    return next !== null;
-  }
-
-  async applyAccepted(discussionId: string): Promise<boolean> {
-    const next = await this.runDocumentAction(
-      "Applying suggestion...",
-      (current) =>
-        this.backend.applyAccepted(current.path, current.content_token, {
-          discussion_id: discussionId,
-        }),
-      "Accepted suggestion applied",
-    );
-    if (next !== null) this.editor?.focus();
-    return next !== null;
+  async confirmReview(): Promise<boolean> {
+    const batch = this.bulkReview;
+    if (!batch) return false;
+    const ok = await this.review(batch.steps, batch.token);
+    if (ok) {
+      this.bulkReview = null;
+      this.editor?.focus();
+    }
+    return ok;
   }
 
   async reattachDiscussion(
@@ -1263,7 +1380,7 @@ export class TeffStore {
           end: range.end,
           reason: reason.trim(),
         }),
-      "Discussion reattached to new selection",
+      "Comment moved to the selected text",
     );
     if (next !== null) {
       this.reattachingDiscussionId = null;
@@ -1273,19 +1390,18 @@ export class TeffStore {
   }
 
   selectDiscussion(discussionId: string | null, scrollEditor = true): void {
+    const discussion = discussionId === null ? null :
+      this.view?.discussions.find((d) => d.id === discussionId);
     this.selectedDiscussionId = discussionId;
-    if (discussionId !== null) {
-      this.marginOpen = true;
+    if (discussion) {
+      this.commentDisplay = "expanded";
+      this.markRead(discussion.id);
     }
-    if (this.editor !== null && this.view !== null) {
-      this.editor.updateDecorations(this.view, discussionId);
-      if (scrollEditor && discussionId !== null) {
-        const discussion = this.view.discussions.find(
-          (d) => d.id === discussionId,
-        );
-        if (discussion !== undefined) {
-          this.editor.selectAnchor(discussion.anchor);
-        }
+    if (this.editor && this.view) {
+      this.editor.updateDecorations(this.annotatedView, discussionId);
+      if (scrollEditor && discussion) {
+        this.editor.collapseSelection();
+        this.editor.scrollToDiscussion(discussion.id);
       }
     }
   }
@@ -1314,7 +1430,7 @@ export class TeffStore {
 
   async submitRecovery(request: RecoveryRequest): Promise<boolean> {
     if (this.busy) return false;
-    const flushed = await this.flushDirectEdits();
+    const flushed = await this.flushDocument();
     if (!flushed || this.view === null) return false;
     this.busy = true;
     this.busyLabel = "Recovering document...";
@@ -1418,7 +1534,7 @@ export class TeffStore {
       this.pushToast("error", "Enter a short summary of your changes.");
       return false;
     }
-    const flushed = await this.flushDirectEdits();
+    const flushed = await this.flushDocument();
     if (!flushed) return false;
 
     this.busy = true;
@@ -1478,7 +1594,7 @@ export class TeffStore {
       this.pushToast("error", "No Markdown documents found to merge.");
       return false;
     }
-    const flushed = await this.flushDirectEdits();
+    const flushed = await this.flushDocument();
     if (!flushed) return false;
 
     this.busy = true;
@@ -1541,7 +1657,7 @@ export class TeffStore {
   ): Promise<boolean> {
     if (this.busy || this.pendingSemanticConflict === null) return false;
     const pending = this.pendingSemanticConflict;
-    const flushed = await this.flushDirectEdits();
+    const flushed = await this.flushDocument();
     if (!flushed) return false;
 
     this.busy = true;
@@ -1587,7 +1703,7 @@ export class TeffStore {
     const repo = this.repoPath.trim();
     if (repo.length === 0) return false;
     const remote = this.selectedRemote.trim() || "origin";
-    const flushed = await this.flushDirectEdits();
+    const flushed = await this.flushDocument();
     if (!flushed) return false;
 
     this.busy = true;

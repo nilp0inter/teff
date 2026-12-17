@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    Bell,
     CheckCircle2,
     ChevronRight,
     Cloud,
@@ -114,11 +115,18 @@
 
     {#if store.view !== null}
       <div class="save-pill" title="Auto-save status">
-        {#if store.busy}
+        {#if store.suggestionError}
+          <button type="button" class="btn btn-sm" onclick={() => void store.retrySuggestions()}>
+            Not saved. Retry
+          </button>
+        {:else if store.busy}
           <Loader2 size={13} class="spin" />
           <span>{store.busyLabel || "Working..."}</span>
         {:else if store.saveState === "saving"}
           <Loader2 size={13} class="spin" />
+          <span>Saving</span>
+        {:else if store.suggestionDirty}
+          <span class="dot dot-dirty"></span>
           <span>Saving</span>
         {:else if store.saveState === "dirty"}
           <span class="dot dot-dirty"></span>
@@ -178,15 +186,37 @@
       <button
         type="button"
         class="comments-btn"
-        class:is-active={store.marginOpen}
-        title="Toggle comments & suggestions"
-        onclick={() => (store.marginOpen = !store.marginOpen)}
+        class:is-active={store.historyOpen}
+        title="Comment history (Ctrl+Alt+Shift+A)"
+        aria-label="Comment history"
+        aria-pressed={store.historyOpen}
+        onclick={() => {
+          if (store.historyOpen) {
+            store.historyOpen = false;
+            store.selectDiscussion(null);
+          } else store.showHistory();
+        }}
       >
         <MessageSquare size={15} />
         {#if store.openDiscussionCount > 0}
           <span class="count-chip">{store.openDiscussionCount}</span>
         {/if}
       </button>
+      <select class="display-comments" aria-label="Comment display" value={store.commentDisplay}
+        onchange={(event) => {
+          const mode = event.currentTarget.value;
+          if (mode === "expanded" || mode === "minimized" || mode === "hidden") store.displayComments(mode);
+        }}>
+        <option value="expanded">Expanded</option>
+        <option value="minimized">Minimized</option>
+        <option value="hidden">Hidden</option>
+      </select>
+      {#if store.unread.size}
+        <button type="button" class="comments-btn" aria-label="Unread notifications"
+          title="Mentions, assignments and replies in this document" onclick={() => store.showHistory("unread")}>
+          <Bell size={15} />{store.unread.size}
+        </button>
+      {/if}
     {/if}
 
     <button
@@ -236,6 +266,17 @@
 </header>
 
 <style>
+  .display-comments {
+    max-width: 100px;
+    background: transparent;
+    border: 0;
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+  @media (max-width: 1150px) {
+    .display-comments { width: 22px; }
+  }
+
   .topbar {
     height: 50px;
     min-height: 50px;
