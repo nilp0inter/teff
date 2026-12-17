@@ -11,6 +11,7 @@
 node_modules/
 /dist/
 *.tsbuildinfo
+.vite/
 
 # Local environment and editor files
 .env
