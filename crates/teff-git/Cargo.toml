@@ -1,6 +1,6 @@
 [package]
 name = "teff-git"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Small typed adapter over the system Git CLI for Teff repositories"
 license = "MIT OR Apache-2.0"

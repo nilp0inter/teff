@@ -3682,7 +3682,7 @@ dependencies = [
 
 [[package]]
 name = "teff-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "teff-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "teff-merkle",
@@ -3701,7 +3701,7 @@ dependencies = [
 
 [[package]]
 name = "teff-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gdk",
  "gtk",
@@ -3717,7 +3717,7 @@ dependencies = [
 
 [[package]]
 name = "teff-format"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pulldown-cmark",
  "quick-xml 0.42.0",
@@ -3728,11 +3728,11 @@ dependencies = [
 
 [[package]]
 name = "teff-git"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "teff-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rmcp",
  "schemars 1.2.3",
@@ -3746,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "teff-merge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "diffy",
  "teff-core",
@@ -3755,14 +3755,14 @@ dependencies = [
 
 [[package]]
 name = "teff-merkle"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sha1",
 ]
 
 [[package]]
 name = "teff-scenarios"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "teff-core",
@@ -3775,7 +3775,7 @@ dependencies = [
 
 [[package]]
 name = "teff-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "atomic-write-file",
  "fs4",
