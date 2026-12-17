@@ -207,9 +207,9 @@ Guards: current branch `main`, HEAD equals `expected_head`, clean worktree, no
 merge in progress or unmerged paths, valid normalized paths, and document
 tokens matching the worktree.
 
-Teff fetches remote `main`, computes the merge base between `expected_head` and
-the fetched remote commit, and performs a pure three-way merge for each listed
-document using base, ours, and theirs bytes:
+Teff fetches remote `main` and computes the merge base. If the histories
+diverge, Teff merges each listed document from the base, local and remote
+versions:
 
 - **Body B** is merged as text with conflict markers parsed into
   `{ base, ours, theirs }` hunks.
@@ -224,12 +224,10 @@ commit, and commits with `git commit --no-edit -S` as one signed two-parent
 commit. The result has `status: "clean"`, `merge_commit`, `parents`
 (`[ours, theirs]`), and per-document merged results.
 
-Outcomes `status: "up_to_date"` and `status: "fast_forward"` mean Git did not
-need a new merge commit; the worktree already has the fetched commit (up to
-date) or advances to it (fast-forward). They report `merge_commit: null` for
-`up_to_date` and the target commit for `fast_forward`. A divergent clean merge
-reports `status: "clean"`, `merge_commit` (the new signed commit), `parents`
-(`[ours, theirs]`), and per-document merged results.
+If `HEAD` already contains the remote commit, Teff returns `up_to_date` and
+`merge_commit: null`. If the remote branch is strictly ahead, Teff advances
+`main` to the remote commit. The result reports `fast_forward` and the remote
+commit ID in `merge_commit`. Neither operation creates a commit.
 
 If any document has conflicts, the result has `status: "conflicts"`,
 `merge_commit: null`, no merge in progress, and an unchanged clean worktree,

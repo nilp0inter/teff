@@ -714,6 +714,223 @@ fn begin_merge_fetched_main_refuses_when_merge_in_progress() {
 }
 
 #[test]
+fn begin_merge_fetched_main_fast_forwards_strict_descendant_safely() {
+    let ctx = TestContext::new("prepared-ff");
+    let remote = ctx.create_bare_remote("remote.git");
+    let repo_a = ctx.init_repo("a");
+    ctx.add_remote(&repo_a, "origin", &remote);
+    let git_a = ctx.open(&repo_a);
+
+    ctx.write(&repo_a, "docs/base.teff", b"base\n");
+    let base = ctx.commit_paths(&repo_a, &["docs/base.teff"], "base", true);
+    assert_eq!(
+        git_a.push_main("origin").expect("base push").status,
+        PushStatus::NewBranch
+    );
+
+    let same = git_a
+        .begin_merge_fetched_main("origin")
+        .expect("same commit");
+    match same {
+        PreparedMerge::UpToDate { commit, .. } => assert_eq!(commit, base),
+        other => panic!("expected UpToDate, got {other:?}"),
+    }
+    assert_eq!(ctx.rev_parse(&repo_a, "HEAD"), base);
+    assert!(!git_a.merge_in_progress().expect("no merge state"));
+
+    let repo_b = ctx.clone_repo(&remote, "b");
+    let git_b = ctx.open(&repo_b);
+    ctx.write(&repo_b, "docs/remote.teff", b"remote\n");
+    let remote_tip = ctx.commit_paths(&repo_b, &["docs/remote.teff"], "remote work", true);
+    assert_eq!(
+        git_b.push_main("origin").expect("remote push").status,
+        PushStatus::FastForward
+    );
+
+    let fast_forward = git_a
+        .begin_merge_fetched_main("origin")
+        .expect("fast-forward descendant");
+    match &fast_forward {
+        PreparedMerge::FastForward {
+            previous, commit, ..
+        } => {
+            assert_eq!(previous.as_deref(), Some(base.as_str()));
+            assert_eq!(commit, &remote_tip);
+        }
+        other => panic!("expected FastForward, got {other:?}"),
+    }
+    assert_eq!(fast_forward.commit(), Some(remote_tip.as_str()));
+    assert_eq!(ctx.rev_parse(&repo_a, "HEAD"), remote_tip);
+    assert_eq!(ctx.parents(&repo_a, &remote_tip), vec![base.clone()]);
+    assert_eq!(
+        fs::read(repo_a.join("docs/remote.teff")).expect("worktree updated"),
+        b"remote\n"
+    );
+    assert!(git_a.status().expect("status").is_clean());
+    assert!(!git_a.merge_in_progress().expect("no merge state"));
+
+    ctx.write(&repo_a, "docs/local.teff", b"local\n");
+    let local_tip = ctx.commit_paths(&repo_a, &["docs/local.teff"], "local work", true);
+    let behind = git_a
+        .begin_merge_fetched_main("origin")
+        .expect("remote behind local");
+    match behind {
+        PreparedMerge::UpToDate { commit, .. } => assert_eq!(commit, local_tip),
+        other => panic!("expected UpToDate, got {other:?}"),
+    }
+    assert_eq!(ctx.rev_parse(&repo_a, "HEAD"), local_tip);
+    assert!(git_a.status().expect("status").is_clean());
+}
+
+#[test]
+fn fast_forward_main_guards_head_and_rejects_non_descendants() {
+    let ctx = TestContext::new("ff-guards");
+    let remote = ctx.create_bare_remote("remote.git");
+    let repo_a = ctx.init_repo("a");
+    ctx.add_remote(&repo_a, "origin", &remote);
+    let git_a = ctx.open(&repo_a);
+
+    ctx.write(&repo_a, "docs/base.teff", b"base\n");
+    let base = ctx.commit_paths(&repo_a, &["docs/base.teff"], "base", true);
+    assert_eq!(
+        git_a.push_main("origin").expect("base push").status,
+        PushStatus::NewBranch
+    );
+
+    let repo_b = ctx.clone_repo(&remote, "b");
+    let git_b = ctx.open(&repo_b);
+    ctx.write(&repo_b, "docs/remote.teff", b"remote\n");
+    let remote_tip = ctx.commit_paths(&repo_b, &["docs/remote.teff"], "remote work", true);
+    assert_eq!(
+        git_b.push_main("origin").expect("remote push").status,
+        PushStatus::FastForward
+    );
+
+    assert_eq!(git_a.fetch("origin").unwrap().commit, remote_tip);
+    match git_a
+        .fast_forward_main(&remote_tip, &remote_tip)
+        .expect_err("stale expected head")
+    {
+        GitError::HeadMismatch { expected, actual } => {
+            assert_eq!(expected, remote_tip);
+            assert_eq!(actual.as_deref(), Some(base.as_str()));
+        }
+        other => panic!("expected HeadMismatch, got {other:?}"),
+    }
+    assert_eq!(ctx.rev_parse(&repo_a, "HEAD"), base);
+    assert!(!repo_a.join("docs/remote.teff").exists());
+
+    match git_a
+        .fast_forward_main(&base, &base)
+        .expect_err("same target is not a strict descendant")
+    {
+        GitError::NotFastForward { expected, target } => {
+            assert_eq!(expected, base);
+            assert_eq!(target, base);
+        }
+        other => panic!("expected NotFastForward, got {other:?}"),
+    }
+    assert_eq!(ctx.rev_parse(&repo_a, "HEAD"), base);
+
+    let outcome = git_a
+        .fast_forward_main(&base, &remote_tip)
+        .expect("strict descendant fast-forward");
+    assert_eq!(outcome.previous, base);
+    assert_eq!(outcome.commit, remote_tip);
+    assert_eq!(ctx.rev_parse(&repo_a, "HEAD"), remote_tip);
+    assert_eq!(ctx.parents(&repo_a, &remote_tip), vec![base.clone()]);
+    assert_eq!(
+        fs::read(repo_a.join("docs/remote.teff")).expect("worktree updated"),
+        b"remote\n"
+    );
+    assert!(git_a.status().expect("status").is_clean());
+    assert!(!git_a.merge_in_progress().expect("no merge state"));
+
+    match git_a
+        .fast_forward_main(&remote_tip, &base)
+        .expect_err("ancestor target is not a descendant")
+    {
+        GitError::NotFastForward { expected, target } => {
+            assert_eq!(expected, remote_tip);
+            assert_eq!(target, base);
+        }
+        other => panic!("expected NotFastForward, got {other:?}"),
+    }
+    assert_eq!(ctx.rev_parse(&repo_a, "HEAD"), remote_tip);
+    assert_eq!(
+        fs::read(repo_a.join("docs/remote.teff")).expect("unchanged worktree"),
+        b"remote\n"
+    );
+}
+
+#[test]
+fn begin_merge_main_refuses_head_mismatch_before_movement() {
+    let ctx = TestContext::new("begin-guard");
+    let remote = ctx.create_bare_remote("remote.git");
+    let repo_a = ctx.init_repo("a");
+    ctx.add_remote(&repo_a, "origin", &remote);
+    let git_a = ctx.open(&repo_a);
+
+    ctx.write(&repo_a, "docs/base.teff", b"base\n");
+    let base = ctx.commit_paths(&repo_a, &["docs/base.teff"], "base", true);
+    assert_eq!(
+        git_a.push_main("origin").expect("base push").status,
+        PushStatus::NewBranch
+    );
+
+    let repo_b = ctx.clone_repo(&remote, "b");
+    let git_b = ctx.open(&repo_b);
+    ctx.write(&repo_b, "docs/remote.teff", b"remote\n");
+    let remote_tip = ctx.commit_paths(&repo_b, &["docs/remote.teff"], "remote work", true);
+    assert_eq!(
+        git_b.push_main("origin").expect("remote push").status,
+        PushStatus::FastForward
+    );
+
+    ctx.write(&repo_a, "docs/local.teff", b"local\n");
+    let local_tip = ctx.commit_paths(&repo_a, &["docs/local.teff"], "local work", true);
+
+    assert_eq!(git_a.fetch("origin").unwrap().commit, remote_tip);
+    match git_a
+        .begin_merge_main(&remote_tip, &remote_tip)
+        .expect_err("stale expected head")
+    {
+        GitError::HeadMismatch { expected, actual } => {
+            assert_eq!(expected, remote_tip);
+            assert_eq!(actual.as_deref(), Some(local_tip.as_str()));
+        }
+        other => panic!("expected HeadMismatch, got {other:?}"),
+    }
+    assert_eq!(ctx.rev_parse(&repo_a, "HEAD"), local_tip);
+    assert!(!git_a.merge_in_progress().expect("no merge state"));
+    assert!(git_a.status().expect("clean after refusal").is_clean());
+    assert!(!repo_a.join("docs/remote.teff").exists());
+    assert!(repo_a.join("docs/local.teff").exists());
+
+    let prepared = git_a
+        .begin_merge_main(&local_tip, &remote_tip)
+        .expect("prepare divergent merge");
+    match &prepared {
+        PreparedMerge::Prepared {
+            ours,
+            theirs,
+            base: prepared_base,
+            ..
+        } => {
+            assert_eq!(ours, &local_tip);
+            assert_eq!(theirs, &remote_tip);
+            assert_eq!(prepared_base, &base);
+        }
+        other => panic!("expected Prepared, got {other:?}"),
+    }
+    assert_eq!(
+        git_a.merge_head().expect("merge head").as_deref(),
+        Some(remote_tip.as_str())
+    );
+    assert_eq!(ctx.parents(&repo_a, &remote_tip), vec![base]);
+}
+
+#[test]
 fn writes_require_main_and_reject_detached_head() {
     let ctx = TestContext::new("guard");
     let repo = ctx.init_repo("repo");

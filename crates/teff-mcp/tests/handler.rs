@@ -556,21 +556,18 @@ fn invalid_paths_tokens_actors_and_uuids_are_rejected_as_structured_errors() {
 }
 
 #[test]
-fn check_reports_strict_and_default_status_without_writing() {
+fn check_reports_desync_after_edit_across_marker_without_writing() {
     let dir = TempDir::new().expect("tempdir");
     let path = write_document(&dir, "check.md", "Hello world\n");
     let server = server();
     let view = open(&server, &path);
-    let view = add_comment(&server, &path, &token_of(&view));
-    let view = success(server.direct_edit(Parameters(DirectEditParams {
-        path: path_string(&path),
-        content_token: token_of(&view),
-        edits: vec![BodyEditParam {
-            start: 0,
-            end: 5,
-            replacement: "Howdy".to_owned(),
-        }],
-    })));
+    let commented = add_comment(&server, &path, &token_of(&view));
+    let view = mcp_edit(&server, &path, &token_of(&commented), 0, 11, "Goodbye");
+    assert_eq!(view["body"], "Goodbye\n");
+    let discussion = &view["discussions"][0];
+    assert_eq!(discussion["id"], commented["discussions"][0]["id"]);
+    assert_eq!(discussion["anchor"]["marker_endpoint"], 7);
+    assert_eq!(discussion["health"], "desync");
     assert_eq!(view["has_stale"], true);
     let before = fs::read(&path).expect("read before");
 
@@ -915,6 +912,45 @@ fn mcp_edit(
 }
 
 #[test]
+fn semantic_merge_advances_to_the_remote_commit_without_an_extra_commit() {
+    let dir = TempDir::new().unwrap();
+    let server = server();
+    let (remote, key, allowed) = init_signed_repo(&dir, "remote");
+    let path = remote.join("log.md");
+    fs::write(&path, "Red bell\n").unwrap();
+    let token = token_of(&open(&server, &path));
+    let base = mcp_commit(&server, &remote, "log.md", &token, None, "base");
+    let base = base["commit"].as_str().unwrap();
+    let repo = clone_signed(&dir, &remote, "local", &key, &allowed);
+    let edited = mcp_edit(&server, &path, &token, 0, 3, "Blue");
+    let updated = token_of(&edited);
+    let tip = mcp_commit(&server, &remote, "log.md", &updated, Some(base), "update");
+    let tip = tip["commit"].as_str().unwrap();
+
+    let merge = |head: &str, content_token| {
+        success(server.semantic_merge(Parameters(SemanticMergeParams {
+            repo_path: path_string(&repo),
+            expected_head: head.to_owned(),
+            remote: "origin".to_owned(),
+            documents: vec![CommitDocumentParam {
+                path: "log.md".to_owned(),
+                content_token,
+            }],
+        })))
+    };
+    let result = merge(base, token);
+    assert_eq!(result["status"], "fast_forward");
+    assert_eq!(result["merge_commit"], tip);
+    assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]).trim(), tip);
+    assert_eq!(fs::read(repo.join("log.md")).unwrap(), b"Blue bell\n");
+    assert!(git_ok(&repo, &["status", "--porcelain"]).is_empty());
+
+    let repeated = merge(tip, updated);
+    assert_eq!(repeated["status"], "up_to_date");
+    assert!(repeated["merge_commit"].is_null());
+}
+
+#[test]
 fn semantic_conflict_resolution_is_path_keyed_complete_and_atomic() {
     let dir = TempDir::new().expect("tempdir");
     let (repo, key, allowed) = init_signed_repo(&dir, "repo");
@@ -1179,6 +1215,30 @@ fn recover_document_restore_from_commit_returns_receipt() {
     assert_eq!(recovered["document"]["valid"], true);
     assert_eq!(recovered["document"]["content_token"], base_token);
     assert_eq!(fs::read(&path).unwrap(), base_raw);
+}
+
+#[test]
+fn removing_the_last_damaged_discussion_preserves_the_markdown_body() {
+    let dir = TempDir::new().unwrap();
+    let path = write_document(&dir, "cut.md", "Pilot ship\n");
+    let server = server();
+    let original = open(&server, &path);
+    let view = add_comment(&server, &path, &token_of(&original));
+    let target = &view["discussions"][0];
+    corrupt_root(&path, target["root"].as_str().unwrap());
+    let damaged = open(&server, &path);
+    let recovered = success(server.recover_document(Parameters(RecoverDocumentParams {
+        path: path_string(&path),
+        content_token: token_of(&damaged),
+        actor: "Ona Sound".to_owned(),
+        reason: "Remove the damaged footnote".to_owned(),
+        mode: RecoveryModeParam::RemoveDiscussion {
+            discussion_id: target["id"].as_str().unwrap().to_owned(),
+        },
+    })));
+    assert_eq!(recovered["document"]["body"], damaged["body"]);
+    assert_eq!(token_of(&recovered["document"]), token_of(&original));
+    assert_eq!(fs::read(&path).unwrap(), b"Pilot ship\n");
 }
 
 #[test]

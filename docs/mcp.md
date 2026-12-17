@@ -207,10 +207,13 @@ write when refused.
   `discussion_id` to the Markdown body. It is refused when acceptance is
   conflicting, stale, desynchronized, corrupt, or not applicable. It does not
   take an `actor`.
-- **`direct_edit`** replaces explicit body byte ranges with UTF-8 Markdown
-  `edits`. `edits` must be non-empty, non-overlapping ranges with `start <= end`
-  and valid UTF-8 boundaries; an edit range must not contain a discussion
-  marker or overlap quarantine. It does not take an `actor`.
+- **`direct_edit`** replaces body byte ranges with UTF-8 Markdown. Supply at
+  least one edit. Ranges must not overlap each other or quarantined bytes.
+  Each range must use UTF-8 boundaries and satisfy `start <= end`.
+  If a range crosses a discussion marker, Teff keeps the marker at the end of
+  the replacement. If the selected text no longer matches its digest, the
+  discussion reports `health: "desync"`. Use `reattach` to select the new
+  text. `direct_edit` does not take an `actor`.
 
 ### Explicit recovery
 
@@ -230,8 +233,9 @@ the file, verifies the historical document is valid, and overwrites the file.
 { "mode": "remove_discussion", "discussion_id": "<canonical UUIDv7>" }
 ```
 
-Removes the damaged discussion together with its marker and metadata, provided
-isolation is unambiguous and the result is clean.
+Teff removes the damaged discussion, its marker and any separator unique to
+its definition. The Markdown body stays unchanged. If the boundaries are
+ambiguous or the result is not clean, Teff refuses removal.
 
 ```json
 { "mode": "accept_current_bytes", "discussion_id": "<canonical UUIDv7>" }
@@ -278,9 +282,11 @@ external Git configuration. `git_commit_signed` creates a signed commit
   merges each listed document. If any document reports conflicts, it returns
   `SemanticMergeView` with `status: "conflicts"`, `conflict_report`, and
   `merge_commit: null`; it leaves HEAD, the worktree, and MERGE_HEAD untouched.
-  If all documents merge cleanly, it completes the Git merge and returns
-  `status` `clean`, `up_to_date`, or `fast_forward` with `merge_commit` and
-  `parents`. Errors include `stale_head` (`operation: "semantic merge"`),
+  If the remote commit descends from local `HEAD`, Teff advances `main` to
+  that commit and returns `fast_forward`. No new commit is necessary.
+  If local `HEAD` already contains the remote commit, Teff returns `up_to_date`.
+  A clean merge of divergent histories returns `clean` and a signed merge commit.
+  Errors include `stale_head` (`operation: "semantic merge"`),
   `stale_remote_head`, `dirty_worktree`, `stale_document`,
   `semantic_merge_error`, `unresolved_conflicts`, and `invalid_input`.
 - **`resolve_semantic_conflicts`** resolves every reported semantic conflict

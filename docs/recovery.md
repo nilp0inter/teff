@@ -108,9 +108,10 @@ UI label: **Remove corrupt discussion (preserve unrelated bytes)**
 { "mode": "remove_discussion", "discussion_id": "<uuidv7>" }
 ```
 
-Teff removes one discussion's inline marker token and its entire footnote
-definition block, including the summary and hidden metadata. Every other raw
-byte in the document is preserved. The receipt `target` is the discussion ID.
+Teff removes the inline marker and the footnote definition. If the next
+definition needs the blank-line separator, Teff keeps it. Otherwise, Teff
+removes it. The Markdown body and all other discussions stay byte-for-byte
+intact. The receipt `target` is the discussion ID.
 
 Preconditions and behavior:
 

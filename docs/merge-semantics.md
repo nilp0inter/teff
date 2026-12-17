@@ -267,29 +267,26 @@ document guards:
   (no tags/prune/submodules); merge base is
   `git merge_base(expected_head, fetched.commit)`.
 
-For `semantic_merge`, each requested document is read from base
-(`merge_base`), ours (`expected_head`), and theirs (fetched commit), verified
-again against the requested token for ours, and passed to `merge_with` with
-`render_summary_for_merge`. If any document has conflicts, the service returns
-`SemanticMergeView { status: "conflicts", conflict_report }` **without writing
-the worktree or committing** (the fetch has updated the remote-tracking ref).
-If all documents are clean, the service completes the merge:
+For `semantic_merge`, the service also compares each document token with the
+bytes in `expected_head`. The relationship between the commits determines
+the result:
 
-1. `Git::begin_merge_fetched_main(remote)` fetches again and starts
-   `git merge --no-commit --no-ff --no-edit --no-autostash -- <tracking ref>`;
-   it reports `Prepared`/`Conflicts` with claimed ours/theirs/base, or
-   `UpToDate`/`FastForward`.
-2. For prepared merges, it rechecks that ours == `expected_head`, theirs == the
-   fetched commit, and base is unchanged; otherwise it aborts the merge and
-   returns a stale/merge error.
-3. It writes each merged document atomically, stages the requested paths, checks
-   that no unmerged Git conflicts remain, verifies `MERGE_HEAD == theirs`, and
-   commits with `git commit --no-edit -S` (a signed merge commit). Any failure
-   after starting the merge triggers `git merge --abort` when a merge is in
-   progress.
-4. Returns `SemanticMergeView` with status `clean` (or `up_to_date`/
-   `fast_forward`), base/ours/theirs commit ids, merge commit and parents when
-   created, per-document merged bytes, and no conflict report.
+- If local `HEAD` already contains the remote commit, Teff returns `up_to_date`.
+  The worktree stays unchanged and `merge_commit` is `null`.
+- If local `HEAD` is a strict ancestor of the remote commit, Teff advances
+  `main` to the verified remote commit. The result reports `fast_forward`
+  and the remote commit ID in `merge_commit`. Git creates no new commit.
+- If the histories diverge, Teff merges each document from the base, local
+  and remote versions. If any document has conflicts, Teff returns
+  `status: "conflicts"` and a conflict report. The fetch updates the
+  remote-tracking ref, but `HEAD` and the worktree stay unchanged.
+
+For a clean divergent merge, Teff verifies the local commit, the remote
+commit and the merge base. It writes each merged document atomically and
+stages the requested paths. Git must have no unresolved conflicts and
+`MERGE_HEAD` must match the remote commit. Teff creates a signed two-parent
+commit with `git commit --no-edit -S` and returns `clean`. If a step fails
+during the merge, Teff aborts the merge.
 
 For `resolve_semantic_conflicts`, the request must include `expected_head`,
 `expected_theirs` (the reported conflict `theirs`), remote, documents, and a

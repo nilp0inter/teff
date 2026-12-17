@@ -174,6 +174,14 @@ impl Document {
         self.raw.clone()
     }
 
+    /// Canonical blank-line separator immediately before a footer definition
+    /// header, or `None` when the header is not preceded by a blank line.
+    pub(crate) fn definition_separator_span(&self, header_start: usize) -> Option<Range<usize>> {
+        let text = std::str::from_utf8(&self.raw).ok()?;
+        let lines = split_lines(text);
+        canonical_separator_span(&lines, header_start)
+    }
+
     /// Body projection `B`: ordinary Markdown bytes with Teff markers and
     /// recognized Teff footnote definitions removed.
     pub fn body(&self) -> &[u8] {
@@ -541,13 +549,9 @@ impl Document {
             .collect();
         removed_spans.extend(raw_defs.iter().map(|definition| definition.span.clone()));
         for definition in &raw_defs {
-            if let Some(index) = line_index_at(&lines, definition.header_span.start)
-                && index > 0
+            if let Some(separator) = canonical_separator_span(&lines, definition.header_span.start)
             {
-                let previous = lines[index - 1];
-                if previous.end == definition.header_span.start && previous.text.trim().is_empty() {
-                    removed_spans.push(previous.start..previous.end);
-                }
+                removed_spans.push(separator);
             }
         }
         removed_spans.sort_by_key(|span| span.start);
@@ -869,6 +873,21 @@ fn split_lines(text: &str) -> Vec<RawLine<'_>> {
 
 fn line_index_at(lines: &[RawLine<'_>], offset: usize) -> Option<usize> {
     lines.binary_search_by_key(&offset, |line| line.start).ok()
+}
+
+/// Returns the line span of the canonical blank-line separator immediately
+/// before a footer definition header.
+fn canonical_separator_span(lines: &[RawLine<'_>], header_start: usize) -> Option<Range<usize>> {
+    let index = line_index_at(lines, header_start)?;
+    if index == 0 {
+        return None;
+    }
+    let previous = lines[index - 1];
+    if previous.end == header_start && previous.text.trim().is_empty() {
+        Some(previous.start..previous.end)
+    } else {
+        None
+    }
 }
 
 /// Returns the parsed raw definition and an optional trailing nonblank region

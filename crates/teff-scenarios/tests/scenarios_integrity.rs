@@ -33,23 +33,6 @@ fn corrupt_root(path: &std::path::Path, root: &str) -> Vec<u8> {
     corrupted.into_bytes()
 }
 
-fn remove_raw_spans(raw: &[u8], spans: &[(usize, usize)]) -> Vec<u8> {
-    let mut ordered = spans.to_vec();
-    ordered.sort_by_key(|(start, _)| *start);
-    let mut output = Vec::with_capacity(raw.len());
-    let mut cursor = 0usize;
-    for (start, end) in ordered {
-        if start > cursor && start <= raw.len() {
-            output.extend_from_slice(&raw[cursor..start]);
-        }
-        cursor = cursor.max(end.min(raw.len()));
-    }
-    if cursor < raw.len() {
-        output.extend_from_slice(&raw[cursor..]);
-    }
-    output
-}
-
 fn assert_corrupt_target(error: ServiceError, expected: &str) {
     match error {
         ServiceError::Domain(DomainError::Refused(RefusalReason::CorruptTarget { discussion })) => {
@@ -838,6 +821,7 @@ fn b07_recovery_remove_discussion_preserves_unrelated_and_commits() {
     let view = TeffService::open_document(&doc_path).unwrap();
     let view = comment(&doc_path, &view.content_token, 0, 2, "first");
     let first_id = view.discussions[0].id.clone();
+    let expected_raw = fs::read(&doc_path).unwrap();
     let view = comment(&doc_path, &view.content_token, 6, 8, "second");
     let second = view
         .discussions
@@ -856,19 +840,6 @@ fn b07_recovery_remove_discussion_preserves_unrelated_and_commits() {
     );
     fs::write(&doc_path, &corrupt_raw).unwrap();
     let corrupt_token = ContentToken::from_bytes(corrupt_raw.as_bytes());
-    let corrupted = TeffService::open_document(&doc_path).unwrap();
-    let corrupted_second = corrupted
-        .discussions
-        .iter()
-        .find(|discussion| discussion.id == second_id)
-        .unwrap();
-    let marker = corrupted_second.marker_span.as_ref().unwrap();
-    let definition = corrupted_second.definition_span.as_ref().unwrap();
-    let spans = [
-        (marker.start, marker.end),
-        (definition.start, definition.end),
-    ];
-    let expected_raw = remove_raw_spans(corrupt_raw.as_bytes(), &spans);
 
     let recovered = TeffService::recover_document(
         &doc_path,
@@ -890,7 +861,7 @@ fn b07_recovery_remove_discussion_preserves_unrelated_and_commits() {
     assert_eq!(
         recovered.receipt.mode,
         RecoveryMode::RemoveDiscussion {
-            discussion_id: corrupted_second.id.clone()
+            discussion_id: second_id
         }
     );
     assert!(recovered.receipt.remaining_quarantine.spans.is_empty());

@@ -2560,6 +2560,227 @@ fn semantic_merge_clean_and_conflicting_documents_rolls_back_on_failure() {
 }
 
 #[test]
+fn semantic_merge_fast_forwards_descendant_and_returns_actual_target_bytes() {
+    let dir = TempDir::new().expect("tempdir");
+    let (repo, key, allowed) = init_signed_repo(&dir, "repo");
+    let remote = init_bare_remote(&dir, "origin.git");
+    git_ok(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    let doc_path = repo.join("docs/doc.md");
+    fs::write(&doc_path, b"base line\n").unwrap();
+    let view = TeffService::open_document(&doc_path).unwrap();
+    let view = comment(&doc_path, &view.content_token, 0, 4, "base note");
+    let base_token = view.content_token.clone();
+    let base_commit = commit_document(&repo, "docs/doc.md", &base_token, None, "base");
+    push_main(&repo, &base_commit);
+
+    let clone = clone_signed(&dir, &remote, "clone", &key, &allowed);
+    let theirs_path = clone.join("docs/doc.md");
+    let theirs_base = TeffService::open_document(&theirs_path).unwrap();
+    TeffService::direct_edit(
+        &theirs_path,
+        &theirs_base.content_token,
+        &DirectEditRequest {
+            edits: vec![BodyEdit {
+                start: 0,
+                end: 4,
+                replacement: b"theirs".to_vec(),
+            }],
+        },
+    )
+    .expect("theirs edit");
+    let canonical_text = String::from_utf8(fs::read(&theirs_path).unwrap()).expect("utf8");
+    let drifted_text = canonical_text.replacen("\n\n    <details>", "\n\n\n    <details>", 1);
+    assert_ne!(drifted_text, canonical_text);
+    let drifted_raw = drifted_text.into_bytes();
+    fs::write(&theirs_path, &drifted_raw).unwrap();
+    let theirs_token = ContentToken::from_bytes(&drifted_raw);
+    let theirs_commit = commit_document(
+        &clone,
+        "docs/doc.md",
+        &theirs_token,
+        Some(base_commit.clone()),
+        "theirs drift",
+    );
+    push_main(&clone, &theirs_commit);
+
+    let merged = TeffService::semantic_merge(
+        &repo,
+        &SemanticMergeRequest {
+            expected_head: base_commit.clone(),
+            remote: "origin".to_owned(),
+            documents: vec![DocumentToken {
+                path: "docs/doc.md".to_owned(),
+                content_token: base_token,
+            }],
+        },
+    )
+    .expect("fast-forward semantic merge");
+    assert_eq!(merged.status, "fast_forward");
+    assert_eq!(merged.ours, base_commit);
+    assert_eq!(merged.base, base_commit);
+    assert_eq!(merged.theirs, theirs_commit);
+    assert_eq!(merged.merge_commit.as_deref(), Some(theirs_commit.as_str()));
+    assert_eq!(merged.parents, vec![theirs_commit.clone()]);
+    assert_eq!(merged.documents.len(), 1);
+    assert_eq!(merged.documents[0].status, "clean");
+    assert_eq!(
+        merged.documents[0].merged.as_deref(),
+        Some(drifted_raw.as_slice())
+    );
+    assert_eq!(fs::read(&doc_path).unwrap(), drifted_raw);
+    assert_eq!(
+        git_ok(&repo, &["rev-parse", "HEAD"]).trim(),
+        theirs_commit.as_str()
+    );
+    assert_eq!(commit_parents(&repo, &theirs_commit), vec![base_commit]);
+    assert!(TeffService::git_status(&repo).unwrap().clean);
+    assert_ne!(
+        git(&repo, &["rev-parse", "--verify", "MERGE_HEAD"])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let same = TeffService::semantic_merge(
+        &repo,
+        &SemanticMergeRequest {
+            expected_head: theirs_commit.clone(),
+            remote: "origin".to_owned(),
+            documents: vec![DocumentToken {
+                path: "docs/doc.md".to_owned(),
+                content_token: ContentToken::from_bytes(&drifted_raw),
+            }],
+        },
+    )
+    .expect("up-to-date semantic merge");
+    assert_eq!(same.status, "up_to_date");
+    assert!(same.merge_commit.is_none());
+    assert_eq!(same.parents, vec![theirs_commit.clone()]);
+    assert_eq!(
+        same.documents[0].merged.as_deref(),
+        Some(drifted_raw.as_slice())
+    );
+    assert_eq!(
+        git_ok(&repo, &["rev-parse", "HEAD"]).trim(),
+        theirs_commit.as_str()
+    );
+
+    let local_view = TeffService::open_document(&doc_path).unwrap();
+    TeffService::direct_edit(
+        &doc_path,
+        &local_view.content_token,
+        &DirectEditRequest {
+            edits: vec![BodyEdit {
+                start: 0,
+                end: 6,
+                replacement: b"local".to_vec(),
+            }],
+        },
+    )
+    .expect("local edit");
+    let local_canonical = fs::read_to_string(&doc_path).unwrap();
+    let local_text = if local_canonical.contains("\n\n\n    <details>") {
+        local_canonical
+    } else {
+        let drifted = local_canonical.replacen("\n\n    <details>", "\n\n\n    <details>", 1);
+        assert_ne!(drifted, local_canonical);
+        drifted
+    };
+    assert!(local_text.contains("\n\n\n    <details>"));
+    let local_raw = local_text.into_bytes();
+    fs::write(&doc_path, &local_raw).unwrap();
+    let local_token = ContentToken::from_bytes(&local_raw);
+    let local_commit = commit_document(
+        &repo,
+        "docs/doc.md",
+        &local_token,
+        Some(theirs_commit.clone()),
+        "local work",
+    );
+    let behind = TeffService::semantic_merge(
+        &repo,
+        &SemanticMergeRequest {
+            expected_head: local_commit.clone(),
+            remote: "origin".to_owned(),
+            documents: vec![DocumentToken {
+                path: "docs/doc.md".to_owned(),
+                content_token: local_token,
+            }],
+        },
+    )
+    .expect("remote behind semantic merge");
+    assert_eq!(behind.status, "up_to_date");
+    assert!(behind.merge_commit.is_none());
+    assert_eq!(behind.parents, vec![local_commit.clone()]);
+    assert_eq!(
+        behind.documents[0].merged.as_deref(),
+        Some(local_raw.as_slice())
+    );
+    assert_eq!(fs::read(&doc_path).unwrap(), local_raw);
+    assert_eq!(
+        git_ok(&repo, &["rev-parse", "HEAD"]).trim(),
+        local_commit.as_str()
+    );
+    assert!(TeffService::git_status(&repo).unwrap().clean);
+}
+
+#[test]
+fn semantic_merge_refuses_invalid_fast_forward_target_without_movement() {
+    let dir = TempDir::new().expect("tempdir");
+    let (repo, key, allowed) = init_signed_repo(&dir, "repo");
+    let remote = init_bare_remote(&dir, "origin.git");
+    git_ok(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    let doc_path = repo.join("docs/doc.md");
+    fs::write(&doc_path, b"base line\n").unwrap();
+    let base_token = TeffService::open_document(&doc_path).unwrap().content_token;
+    let base_commit = commit_document(&repo, "docs/doc.md", &base_token, None, "base");
+    push_main(&repo, &base_commit);
+    let base_raw = fs::read(&doc_path).unwrap();
+
+    let clone = clone_signed(&dir, &remote, "clone", &key, &allowed);
+    let theirs_path = clone.join("docs/doc.md");
+    fs::write(&theirs_path, MALFORMED_XML).unwrap();
+    git_ok(&clone, &["add", "--", "docs/doc.md"]);
+    git_ok(&clone, &["commit", "-S", "-m", "invalid target"]);
+    let theirs_commit = git_ok(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    push_main(&clone, &theirs_commit);
+
+    let error = TeffService::semantic_merge(
+        &repo,
+        &SemanticMergeRequest {
+            expected_head: base_commit.clone(),
+            remote: "origin".to_owned(),
+            documents: vec![DocumentToken {
+                path: "docs/doc.md".to_owned(),
+                content_token: base_token,
+            }],
+        },
+    )
+    .expect_err("invalid target document must be refused");
+    assert_eq!(error.code(), "semantic_merge_error");
+    assert_eq!(
+        git_ok(&repo, &["rev-parse", "HEAD"]).trim(),
+        base_commit.as_str()
+    );
+    assert_eq!(fs::read(&doc_path).unwrap(), base_raw);
+    assert!(TeffService::git_status(&repo).unwrap().clean);
+    assert_ne!(
+        git(&repo, &["rev-parse", "--verify", "MERGE_HEAD"])
+            .status
+            .code(),
+        Some(0)
+    );
+}
+
+#[test]
 fn semantic_merge_stale_guards_and_invalid_requests() {
     let dir = TempDir::new().expect("tempdir");
     let (repo, _key, _allowed) = init_signed_repo(&dir, "repo");
@@ -2644,19 +2865,6 @@ fn semantic_merge_stale_guards_and_invalid_requests() {
     )
     .expect_err("duplicate documents");
     assert_eq!(duplicate.code(), "invalid_input");
-}
-
-fn remove_raw_spans(raw: &[u8], spans: &[(usize, usize)]) -> Vec<u8> {
-    let mut ordered = spans.to_vec();
-    ordered.sort_by_key(|span| span.0);
-    let mut output = Vec::with_capacity(raw.len());
-    let mut cursor = 0;
-    for (start, end) in ordered {
-        output.extend_from_slice(&raw[cursor..start]);
-        cursor = end;
-    }
-    output.extend_from_slice(&raw[cursor..]);
-    output
 }
 
 #[test]
@@ -2747,6 +2955,7 @@ fn recovery_remove_discussion_preserves_unrelated_bytes_and_commits() {
     let view = TeffService::open_document(&doc_path).unwrap();
     let view = comment(&doc_path, &view.content_token, 0, 2, "first");
     let first_id = view.discussions[0].id.clone();
+    let expected_raw = fs::read(&doc_path).unwrap();
     let view = comment(&doc_path, &view.content_token, 6, 8, "second");
     let second = view
         .discussions
@@ -2765,23 +2974,6 @@ fn recovery_remove_discussion_preserves_unrelated_bytes_and_commits() {
     );
     fs::write(&doc_path, &corrupt_raw).unwrap();
     let corrupt_token = ContentToken::from_bytes(corrupt_raw.as_bytes());
-    let corrupted_view = TeffService::open_document(&doc_path).unwrap();
-    let corrupted_second = corrupted_view
-        .discussions
-        .iter()
-        .find(|discussion| discussion.id == second_id)
-        .unwrap();
-    let spans = vec![
-        (
-            corrupted_second.marker_span.as_ref().unwrap().start,
-            corrupted_second.marker_span.as_ref().unwrap().end,
-        ),
-        (
-            corrupted_second.definition_span.as_ref().unwrap().start,
-            corrupted_second.definition_span.as_ref().unwrap().end,
-        ),
-    ];
-    let expected_raw = remove_raw_spans(corrupt_raw.as_bytes(), &spans);
 
     let recovered = TeffService::recover_document(
         &doc_path,

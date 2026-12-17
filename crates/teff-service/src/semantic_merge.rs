@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use teff_format::{Document as FormatDocument, EventElement};
-use teff_git::{ConflictEntry, Git, PreparedMerge};
+use teff_git::{ConflictEntry, Git, GitError, PreparedMerge};
 use teff_merge::{
     AnchorIdentity, BodyChoice, ConflictPlan, ConflictReport, DiscussionChoice,
     DiscussionConflictKind, MergeError, MergeOutcome, ResolveError,
@@ -448,6 +448,24 @@ fn finish_prepared_merge(
     ))
 }
 
+fn target_document_results(
+    git: &Git,
+    target_commit: &str,
+    documents: &[MergeDocument],
+) -> Result<Vec<MergeDocumentResult>, ServiceError> {
+    let mut results = Vec::with_capacity(documents.len());
+    for document in documents {
+        let bytes = git.read_document_bytes(target_commit, &document.relative)?;
+        validate_merged_document(&bytes, &document.requested.path)?;
+        results.push(MergeDocumentResult {
+            path: document.requested.path.clone(),
+            merged: Some(bytes),
+            report: None,
+        });
+    }
+    Ok(results)
+}
+
 fn complete_with_prepared_merge(
     git: &Git,
     expected_head: &str,
@@ -457,48 +475,59 @@ fn complete_with_prepared_merge(
     documents: &[MergeDocument],
     merged: &[Vec<u8>],
 ) -> Result<SemanticMergeView, ServiceError> {
-    let prepared = git.begin_merge_fetched_main(remote)?;
+    let second = git.fetch(remote)?;
+    guard_clean_expected_head(git, "semantic merge", expected_head)?;
+    if second.commit != theirs {
+        return Err(ServiceError::StaleRemoteHead {
+            expected: theirs.to_owned(),
+            actual: Some(second.commit),
+        });
+    }
+    let confirmed_base = git.merge_base(expected_head, theirs)?;
+    if confirmed_base != base {
+        return Err(ServiceError::SemanticMerge(
+            "merge base changed during semantic merge".to_owned(),
+        ));
+    }
+    if theirs == expected_head || confirmed_base == theirs {
+        let results = target_document_results(git, expected_head, documents)?;
+        return Ok(clean_view(
+            "up_to_date",
+            expected_head,
+            base,
+            theirs,
+            None,
+            vec![expected_head.to_owned()],
+            &results,
+        ));
+    }
+    if confirmed_base == expected_head {
+        let results = target_document_results(git, theirs, documents)?;
+        let outcome = match git.fast_forward_main(expected_head, theirs) {
+            Ok(outcome) => outcome,
+            Err(GitError::HeadMismatch { expected, actual }) => {
+                return Err(stale_head("semantic merge", Some(expected), actual));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        return Ok(clean_view(
+            "fast_forward",
+            expected_head,
+            base,
+            theirs,
+            Some(outcome.commit.clone()),
+            vec![outcome.commit],
+            &results,
+        ));
+    }
+    let prepared = match git.begin_merge_main(expected_head, theirs) {
+        Ok(prepared) => prepared,
+        Err(GitError::HeadMismatch { expected, actual }) => {
+            return Err(stale_head("semantic merge", Some(expected), actual));
+        }
+        Err(error) => return Err(error.into()),
+    };
     match prepared {
-        PreparedMerge::UpToDate { commit, .. } => {
-            let results: Vec<MergeDocumentResult> = documents
-                .iter()
-                .zip(merged)
-                .map(|(document, bytes)| MergeDocumentResult {
-                    path: document.requested.path.clone(),
-                    merged: Some(bytes.clone()),
-                    report: None,
-                })
-                .collect();
-            Ok(clean_view(
-                "up_to_date",
-                expected_head,
-                base,
-                theirs,
-                None,
-                vec![commit],
-                &results,
-            ))
-        }
-        PreparedMerge::FastForward { commit, .. } => {
-            let results: Vec<MergeDocumentResult> = documents
-                .iter()
-                .zip(merged)
-                .map(|(document, bytes)| MergeDocumentResult {
-                    path: document.requested.path.clone(),
-                    merged: Some(bytes.clone()),
-                    report: None,
-                })
-                .collect();
-            Ok(clean_view(
-                "fast_forward",
-                expected_head,
-                base,
-                theirs,
-                Some(commit.clone()),
-                vec![commit],
-                &results,
-            ))
-        }
         PreparedMerge::Prepared {
             ours,
             theirs: prepared_theirs,
@@ -540,6 +569,12 @@ fn complete_with_prepared_merge(
             }
             finish_prepared_merge(git, expected_head, base, theirs, documents, merged)
         }
+        PreparedMerge::UpToDate { commit, .. } => Err(ServiceError::SemanticMerge(format!(
+            "divergent merge unexpectedly reported up to date at {commit}"
+        ))),
+        PreparedMerge::FastForward { commit, .. } => Err(ServiceError::SemanticMerge(format!(
+            "divergent merge unexpectedly fast-forwarded to {commit}"
+        ))),
     }
 }
 

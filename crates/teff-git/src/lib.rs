@@ -15,8 +15,8 @@ mod util;
 pub use error::{CommandDiagnostics, GitError};
 pub use merge::{ConflictEntry, ConflictStage, MergeOutcome, PreparedMerge};
 pub use repo::{
-    AbortOutcome, CommitOutcome, FetchOutcome, Git, PushOutcome, PushStatus, StageOutcome,
-    MAIN_BRANCH,
+    AbortOutcome, CommitOutcome, FastForwardOutcome, FetchOutcome, Git, PushOutcome, PushStatus,
+    StageOutcome, MAIN_BRANCH,
 };
 pub use signature::{CommitSignature, SignatureFormat, SignatureStatus};
 pub use status::{HeadState, RepoStatus, StatusEntry, StatusKind};

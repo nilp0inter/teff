@@ -70,6 +70,14 @@ pub enum GitError {
     MergeInProgress,
     NoMergeInProgress,
     UnmergedPaths(Vec<PathBuf>),
+    HeadMismatch {
+        expected: String,
+        actual: Option<String>,
+    },
+    NotFastForward {
+        expected: String,
+        target: String,
+    },
 }
 
 impl GitError {
@@ -134,6 +142,13 @@ impl fmt::Display for GitError {
                 }
                 Ok(())
             }
+            Self::HeadMismatch { expected, actual } => {
+                write!(f, "HEAD changed (expected {expected}, actual {actual:?})")
+            }
+            Self::NotFastForward { expected, target } => write!(
+                f,
+                "target {target} is not a strict descendant of {expected}"
+            ),
         }
     }
 }

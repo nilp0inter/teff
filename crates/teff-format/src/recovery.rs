@@ -46,9 +46,10 @@ impl From<CodecError> for RecoveryError {
 }
 
 impl Document {
-    /// Explicitly removes one unambiguous discussion's marker token and full
-    /// definition block. Every other raw byte is preserved and the result is
-    /// verified to parse cleanly.
+    /// Explicitly removes one unambiguous discussion's marker token, full
+    /// definition block, and canonical footer separator line before it. Every
+    /// other raw byte is preserved and the result is verified to parse cleanly
+    /// with an unchanged projected body.
     pub fn recover_remove(&self, discussion_id: &str) -> Result<Vec<u8>, RecoveryError> {
         if let Some(issue) = self.structural_issue() {
             return Err(issue);
@@ -56,20 +57,41 @@ impl Document {
         let record = self.unique_discussion(discussion_id)?;
         let marker_span = self.validate_target_spans(record)?;
 
-        let mut spans = [marker_span, record.definition_span.clone()];
+        let mut spans = vec![marker_span, record.definition_span.clone()];
+        if let Some(separator) = self.definition_separator_span(record.definition_span.start) {
+            let next_definition = self
+                .discussions()
+                .iter()
+                .filter(|other| other.id != record.id)
+                .map(|other| &other.definition_span)
+                .filter(|span| span.start >= record.definition_span.end)
+                .min_by_key(|span| span.start);
+            // If the next definition has no separator of its own (adjacent
+            // definitions), the target separator becomes the next
+            // definition's separator. Keep it so visible body bytes and the
+            // next definition's projected boundary stay unchanged.
+            let next_has_separator = next_definition
+                .map(|span| self.definition_separator_span(span.start).is_some())
+                .unwrap_or(true);
+            if next_has_separator {
+                spans.push(separator);
+            }
+        }
         spans.sort_by_key(|span| span.start);
-        if spans[0].start >= spans[0].end
-            || spans[1].start >= spans[1].end
-            || spans[0].end > spans[1].start
+        if spans
+            .iter()
+            .any(|span| span.start >= span.end || span.end > self.raw().len())
+            || spans.windows(2).any(|pair| pair[0].end > pair[1].start)
         {
             return Err(RecoveryError::AssociationFailure);
         }
 
         let raw = self.raw();
-        let mut output = Vec::with_capacity(raw.len() - (spans[0].len() + spans[1].len()));
+        let removed_bytes: usize = spans.iter().map(|span| span.end - span.start).sum();
+        let mut output = Vec::with_capacity(raw.len() - removed_bytes);
         let mut cursor = 0usize;
         for span in &spans {
-            if span.start < cursor || span.end > raw.len() {
+            if span.start < cursor {
                 return Err(RecoveryError::AssociationFailure);
             }
             output.extend_from_slice(&raw[cursor..span.start]);
@@ -82,6 +104,7 @@ impl Document {
             || !reparsed.diagnostics().is_empty()
             || !reparsed.quarantine().is_empty()
             || reparsed.discussion(discussion_id).is_some()
+            || reparsed.body() != self.body()
         {
             return Err(RecoveryError::AssociationFailure);
         }

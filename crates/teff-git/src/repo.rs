@@ -54,6 +54,13 @@ pub struct PushOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastForwardOutcome {
+    pub previous: String,
+    pub commit: String,
+    pub diagnostics: CommandDiagnostics,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbortOutcome {
     pub diagnostics: CommandDiagnostics,
 }
@@ -457,7 +464,7 @@ impl Git {
             OsString::from("-S"),
             OsString::from("--no-autostash"),
             OsString::from("--"),
-            OsString::from(&tracking_ref),
+            OsString::from(&target_commit),
         ];
         let output = self.run("merge_fetched_main", &args)?;
         if output.success {
@@ -508,6 +515,148 @@ impl Git {
         self.merge_fetched_main(remote)
     }
 
+    fn guarded_merge_commits(
+        &self,
+        expected_head: &str,
+        target: &str,
+    ) -> Result<(String, String), GitError> {
+        self.require_main_branch()?;
+        if self.merge_head()?.is_some() {
+            return Err(GitError::MergeInProgress);
+        }
+        let conflicts = self.conflicts()?;
+        if !conflicts.is_empty() {
+            return Err(GitError::UnmergedPaths(conflict_paths(&conflicts)));
+        }
+
+        let expected_commit = self.resolve_revision(expected_head)?;
+        let target_commit = self.resolve_revision(target)?;
+        let previous = self.resolve_head_optional()?;
+        if previous.as_deref() != Some(expected_commit.as_str()) {
+            return Err(GitError::HeadMismatch {
+                expected: expected_commit,
+                actual: previous,
+            });
+        }
+        Ok((expected_commit, target_commit))
+    }
+
+    pub fn fast_forward_main(
+        &self,
+        expected_head: &str,
+        target: &str,
+    ) -> Result<FastForwardOutcome, GitError> {
+        let (expected_commit, target_commit) = self.guarded_merge_commits(expected_head, target)?;
+        if target_commit == expected_commit
+            || self.merge_base(&expected_commit, &target_commit)? != expected_commit
+        {
+            return Err(GitError::NotFastForward {
+                expected: expected_commit,
+                target: target_commit,
+            });
+        }
+
+        let args = vec![
+            OsString::from("merge"),
+            OsString::from("--ff-only"),
+            OsString::from("--no-edit"),
+            OsString::from("--no-autostash"),
+            OsString::from("--"),
+            OsString::from(&target_commit),
+        ];
+        let diagnostics = self.run_checked("fast_forward_main", &args)?;
+        let commit = self.resolve_revision("HEAD")?;
+        if commit != target_commit {
+            return Err(GitError::UnexpectedOutput {
+                operation: "fast_forward_main",
+                message: format!(
+                    "fast-forward ended at {commit} instead of target {target_commit}"
+                ),
+                diagnostics: Box::new(diagnostics),
+            });
+        }
+        Ok(FastForwardOutcome {
+            previous: expected_commit,
+            commit,
+            diagnostics,
+        })
+    }
+
+    pub fn begin_merge_main(
+        &self,
+        expected_head: &str,
+        target: &str,
+    ) -> Result<PreparedMerge, GitError> {
+        let (expected_commit, target_commit) = self.guarded_merge_commits(expected_head, target)?;
+        let args = vec![
+            OsString::from("merge"),
+            OsString::from("--no-commit"),
+            OsString::from("--no-ff"),
+            OsString::from("--no-edit"),
+            OsString::from("--no-autostash"),
+            OsString::from("--"),
+            OsString::from(&target_commit),
+        ];
+        let output = self.run("begin_merge_main", &args)?;
+
+        if let Some(merge_head) = self.merge_head()? {
+            if merge_head != target_commit {
+                let _ = self.abort_merge();
+                return Err(GitError::UnexpectedOutput {
+                    operation: "begin_merge_main",
+                    message: format!(
+                        "MERGE_HEAD {merge_head} does not match target {target_commit}"
+                    ),
+                    diagnostics: Box::new(output.diagnostics),
+                });
+            }
+            let ours = self.resolve_revision("HEAD")?;
+            if ours != expected_commit {
+                let _ = self.abort_merge();
+                return Err(GitError::HeadMismatch {
+                    expected: expected_commit,
+                    actual: Some(ours),
+                });
+            }
+            let base = self.merge_base(&ours, &merge_head)?;
+            let conflicts = self.conflicts()?;
+            if conflicts.is_empty() {
+                Ok(PreparedMerge::Prepared {
+                    ours,
+                    theirs: merge_head,
+                    base,
+                    diagnostics: output.diagnostics,
+                })
+            } else {
+                Ok(PreparedMerge::Conflicts {
+                    ours,
+                    theirs: merge_head,
+                    base,
+                    conflicts,
+                    diagnostics: output.diagnostics,
+                })
+            }
+        } else if output.success {
+            let commit = self.resolve_revision("HEAD")?;
+            if commit == expected_commit {
+                Ok(PreparedMerge::UpToDate {
+                    commit,
+                    diagnostics: output.diagnostics,
+                })
+            } else {
+                Err(GitError::UnexpectedOutput {
+                    operation: "begin_merge_main",
+                    message: format!(
+                        "merge completed without MERGE_HEAD at unexpected commit {commit}"
+                    ),
+                    diagnostics: Box::new(output.diagnostics),
+                })
+            }
+        } else {
+            Err(GitError::CommandFailed(Box::new(output.diagnostics)))
+        }
+    }
+
     pub fn begin_merge_fetched_main(&self, remote: &str) -> Result<PreparedMerge, GitError> {
         self.require_main_branch()?;
         validate_remote_name(remote)?;
@@ -520,63 +669,24 @@ impl Git {
         }
 
         let fetched = self.fetch(remote)?;
-        let tracking_ref = tracking_main_ref(remote);
         let previous = self.resolve_head_optional()?;
-        let args = vec![
-            OsString::from("merge"),
-            OsString::from("--no-commit"),
-            OsString::from("--no-ff"),
-            OsString::from("--no-edit"),
-            OsString::from("--no-autostash"),
-            OsString::from("--"),
-            OsString::from(&tracking_ref),
-        ];
-        let output = self.run("begin_merge_fetched_main", &args)?;
-
-        if let Some(theirs) = self.merge_head()? {
-            let ours = self.resolve_revision("HEAD")?;
-            let base = self.merge_base(&ours, &theirs)?;
-            let conflicts = self.conflicts()?;
-            if conflicts.is_empty() {
-                Ok(PreparedMerge::Prepared {
-                    ours,
-                    theirs,
-                    base,
-                    diagnostics: output.diagnostics,
-                })
-            } else {
-                Ok(PreparedMerge::Conflicts {
-                    ours,
-                    theirs,
-                    base,
-                    conflicts,
-                    diagnostics: output.diagnostics,
-                })
-            }
-        } else if output.success {
-            let commit = self.resolve_revision("HEAD")?;
-            if previous.as_deref() == Some(commit.as_str()) {
-                Ok(PreparedMerge::UpToDate {
-                    commit,
-                    diagnostics: output.diagnostics,
-                })
-            } else if commit == fetched.commit {
-                Ok(PreparedMerge::FastForward {
-                    previous,
-                    commit,
-                    diagnostics: output.diagnostics,
-                })
-            } else {
-                Err(GitError::UnexpectedOutput {
-                    operation: "begin_merge_fetched_main",
-                    message: format!(
-                        "merge completed without MERGE_HEAD at unexpected commit {commit}"
-                    ),
-                    diagnostics: Box::new(output.diagnostics),
-                })
-            }
+        let Some(previous_commit) = previous else {
+            return Err(GitError::UnexpectedOutput {
+                operation: "begin_merge_fetched_main",
+                message: "cannot begin a merge on an unborn main branch".to_owned(),
+                diagnostics: Box::new(fetched.diagnostics),
+            });
+        };
+        let base = self.merge_base(&previous_commit, &fetched.commit)?;
+        if base == previous_commit && fetched.commit != previous_commit {
+            let outcome = self.fast_forward_main(&previous_commit, &fetched.commit)?;
+            Ok(PreparedMerge::FastForward {
+                previous: Some(outcome.previous),
+                commit: outcome.commit,
+                diagnostics: outcome.diagnostics,
+            })
         } else {
-            Err(GitError::CommandFailed(Box::new(output.diagnostics)))
+            self.begin_merge_main(&previous_commit, &fetched.commit)
         }
     }
 

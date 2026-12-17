@@ -221,12 +221,12 @@ roots. Callers intentionally change content via `Discussion::new` /
 
 `teff-format::recovery` implements narrow operations on `Document`:
 
-- `recover_remove(discussion_id)` removes the unique discussion's exact marker
-  token and full definition span, preserves all other bytes, reparses the
-  result to require validity with no diagnostics/quarantine and the target
-  absent, and refuses ambiguous boundaries, malformed metadata, association
-  failures, missing discussions, or malformed structural inputs through
-  `RecoveryError`.
+- `recover_remove(discussion_id)` removes the marker and the definition.
+  It removes the blank-line separator unless the next definition needs it.
+  The projected Markdown body must stay byte-for-byte identical. The result
+  must parse without diagnostics or quarantine and must not contain the target.
+  Ambiguous boundaries, malformed input, association failures and missing
+  discussions cause a `RecoveryError`.
 - `recover_accept_current(discussion_id, audit_event)` validates the audit event
   (including no id collision with known discussion/occurrence/event/version ids),
   requires an unambiguous/clean structural/diagnostic context, requires that the

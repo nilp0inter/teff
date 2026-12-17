@@ -1765,11 +1765,13 @@ fn recover_remove_preserves_unrelated_bytes_and_parses_cleanly() {
     let marker_span = record.marker_span.clone();
     let definition_span = record.definition_span.clone();
     assert!(marker_span.start < definition_span.start);
+    let separator_span = (definition_span.start - 1)..definition_span.start;
+    assert_eq!(&VALID[separator_span.clone()], b"\n");
 
     let recovered = doc.recover_remove(A1).unwrap();
     let mut expected = Vec::new();
     expected.extend_from_slice(&VALID[..marker_span.start]);
-    expected.extend_from_slice(&VALID[marker_span.end..definition_span.start]);
+    expected.extend_from_slice(&VALID[marker_span.end..separator_span.start]);
     expected.extend_from_slice(&VALID[definition_span.end..]);
     assert_eq!(recovered, expected);
 
@@ -1778,6 +1780,7 @@ fn recover_remove_preserves_unrelated_bytes_and_parses_cleanly() {
     assert!(reparsed.diagnostics().is_empty());
     assert!(reparsed.quarantine().is_empty());
     assert!(reparsed.discussion(A1).is_none());
+    assert_eq!(reparsed.body(), doc.body());
     let b2 = reparsed.discussion(B2).unwrap();
     let b2_original = doc.discussion(B2).unwrap();
     assert_eq!(b2.stored_root, b2_original.stored_root);
@@ -1805,14 +1808,213 @@ fn recover_remove_preserves_unrelated_bytes_and_parses_cleanly() {
     assert!(clean.discussions().is_empty());
     assert!(clean.markers().is_empty());
     assert_eq!(clean.body(), recovered_remaining.as_slice());
+    assert_eq!(recovered_remaining, doc.body());
 
     // Removing the corrupt target from the root-mismatch fixture is clean too.
     let mismatch_doc = Document::parse(ROOT_MISMATCH);
     let removed = mismatch_doc.recover_remove(ROOTBAD).unwrap();
+    assert_eq!(removed, b"Claim.\n");
     let clean = Document::parse(&removed);
     assert!(clean.is_valid(), "{:?}", clean.diagnostics());
     assert!(clean.diagnostics().is_empty());
     assert!(clean.quarantine().is_empty());
+    assert!(clean.discussions().is_empty());
+    assert_eq!(clean.body(), b"Claim.\n");
+}
+
+#[test]
+fn recover_remove_single_discussion_preserves_visible_body_exactly() {
+    let body = format!("Pilot ship{}\n", marker(TEST_ID));
+    let discussion = discuss(
+        TEST_ID,
+        TEST_OCC,
+        "Single damaged discussion.",
+        anchor(0, b""),
+        vec![event(TEST_E1, &[("kind", "state"), ("value", "open")])],
+    );
+    let encoded = encode(body.as_bytes(), &[discussion]).unwrap();
+    let valid = Document::parse(&encoded);
+    assert!(valid.is_valid(), "{:?}", valid.diagnostics());
+    assert_eq!(valid.body(), b"Pilot ship\n");
+    let root = valid.discussion(TEST_ID).unwrap().stored_root.to_hex();
+    let damaged_text = String::from_utf8(encoded).unwrap().replace(
+        &format!("root=\"{root}\""),
+        "root=\"0000000000000000000000000000000000000000\"",
+    );
+    let damaged = Document::parse(damaged_text.as_bytes());
+    assert!(!damaged.is_valid());
+    assert_eq!(damaged.body(), b"Pilot ship\n");
+
+    let removed = damaged.recover_remove(TEST_ID).unwrap();
+    assert_eq!(removed, b"Pilot ship\n");
+    let clean = Document::parse(&removed);
+    assert!(clean.is_valid(), "{:?}", clean.diagnostics());
+    assert_eq!(clean.body(), b"Pilot ship\n");
+    assert!(clean.markers().is_empty());
+    assert!(clean.discussions().is_empty());
+}
+
+#[test]
+fn recover_remove_preserves_external_whitespace_before_and_after_footer() {
+    let doc = Document::parse(EXTERNAL_WHITESPACE);
+    assert!(doc.is_valid(), "{:?}", doc.diagnostics());
+    let body = doc.body().to_vec();
+    assert_eq!(body, b"Space.\n\n\n\n\n");
+
+    let removed = doc.recover_remove(WS).unwrap();
+    assert_eq!(removed, body);
+    let clean = Document::parse(&removed);
+    assert!(clean.is_valid(), "{:?}", clean.diagnostics());
+    assert_eq!(clean.body(), body);
+    assert!(clean.discussions().is_empty());
+    assert!(clean.markers().is_empty());
+}
+
+#[test]
+fn recover_remove_keeps_separator_required_by_adjacent_definition() {
+    let body = format!(
+        "Pilot ship{}\n  \nSecond claim{}.\n  \n",
+        marker(A1),
+        marker(B2)
+    );
+    let a1 = discuss(
+        A1,
+        A1_OCC,
+        "Pilot note.",
+        anchor(0, b""),
+        vec![event(E1, &[("kind", "state"), ("value", "open")])],
+    );
+    let b2 = discuss(
+        B2,
+        B2_OCC,
+        "Second note.",
+        anchor(0, b""),
+        vec![event(E2, &[("kind", "state"), ("value", "open")])],
+    );
+    let encoded = encode(body.as_bytes(), &[a1, b2]).unwrap();
+    let canonical = String::from_utf8(encoded).unwrap();
+    let adjacent = canonical.replacen(
+        &format!("    </details>\n\n[^teff-{B2}]: Second note."),
+        &format!("    </details>\n[^teff-{B2}]: Second note."),
+        1,
+    );
+    assert_ne!(adjacent, canonical);
+    let valid = Document::parse(adjacent.as_bytes());
+    assert!(valid.is_valid(), "{:?}", valid.diagnostics());
+    let expected_body = b"Pilot ship\n  \nSecond claim.\n  \n";
+    assert_eq!(valid.body(), expected_body);
+    assert_eq!(
+        valid.discussion(B2).unwrap().definition_span.start,
+        valid.discussion(A1).unwrap().definition_span.end
+    );
+
+    let a1_root = valid.discussion(A1).unwrap().stored_root.to_hex();
+    let damaged_text = adjacent.replacen(
+        &format!("root=\"{a1_root}\""),
+        "root=\"0000000000000000000000000000000000000000\"",
+        1,
+    );
+    let damaged = Document::parse(damaged_text.as_bytes());
+    assert!(!damaged.is_valid());
+    assert_eq!(damaged.body(), expected_body);
+    let record = damaged.discussion(A1).unwrap();
+    let marker_span = record.marker_span.clone();
+    let definition_span = record.definition_span.clone();
+    let separator_span = (definition_span.start - 1)..definition_span.start;
+    assert_eq!(&damaged.raw()[separator_span.clone()], b"\n");
+
+    let removed = damaged.recover_remove(A1).unwrap();
+    let raw = damaged.raw();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&raw[..marker_span.start]);
+    expected.extend_from_slice(&raw[marker_span.end..definition_span.start]);
+    expected.extend_from_slice(&raw[definition_span.end..]);
+    assert_eq!(removed, expected);
+
+    let reparsed = Document::parse(&removed);
+    assert!(reparsed.is_valid(), "{:?}", reparsed.diagnostics());
+    assert_eq!(reparsed.body(), expected_body);
+    assert!(reparsed.discussion(A1).is_none());
+    let b2_after = reparsed.discussion(B2).unwrap();
+    assert_eq!(
+        b2_after.stored_root,
+        valid.discussion(B2).unwrap().stored_root
+    );
+
+    let removed_remaining = reparsed.recover_remove(B2).unwrap();
+    assert_eq!(removed_remaining, expected_body);
+    let clean = Document::parse(&removed_remaining);
+    assert!(clean.is_valid(), "{:?}", clean.diagnostics());
+    assert_eq!(clean.body(), expected_body);
+}
+
+#[test]
+fn recover_remove_preserves_multiple_definitions_whitespace_and_crlf_body() {
+    let body = format!(
+        "Pilot ship{}\r\n  \r\nSecond claim{}.\n  \n",
+        marker(A1),
+        marker(B2)
+    );
+    let a1 = discuss(
+        A1,
+        A1_OCC,
+        "Pilot note.",
+        anchor(0, b""),
+        vec![event(E1, &[("kind", "state"), ("value", "open")])],
+    );
+    let b2 = discuss(
+        B2,
+        B2_OCC,
+        "Second note.",
+        anchor(0, b""),
+        vec![event(E2, &[("kind", "state"), ("value", "open")])],
+    );
+    let encoded = encode(body.as_bytes(), &[a1, b2]).unwrap();
+    let valid = Document::parse(&encoded);
+    assert!(valid.is_valid(), "{:?}", valid.diagnostics());
+    let expected_body = b"Pilot ship\r\n  \r\nSecond claim.\n  \n";
+    assert_eq!(valid.body(), expected_body);
+
+    let a1_root = valid.discussion(A1).unwrap().stored_root.to_hex();
+    let damaged_text = String::from_utf8(encoded).unwrap().replacen(
+        &format!("root=\"{a1_root}\""),
+        "root=\"0000000000000000000000000000000000000000\"",
+        1,
+    );
+    let damaged = Document::parse(damaged_text.as_bytes());
+    assert!(!damaged.is_valid());
+    assert_eq!(damaged.body(), expected_body);
+    let record = damaged.discussion(A1).unwrap();
+    let marker_span = record.marker_span.clone();
+    let definition_span = record.definition_span.clone();
+    let separator_span = (definition_span.start - 1)..definition_span.start;
+    assert_eq!(&damaged.raw()[separator_span.clone()], b"\n");
+
+    let removed = damaged.recover_remove(A1).unwrap();
+    let raw = damaged.raw();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&raw[..marker_span.start]);
+    expected.extend_from_slice(&raw[marker_span.end..separator_span.start]);
+    expected.extend_from_slice(&raw[definition_span.end..]);
+    assert_eq!(removed, expected);
+
+    let reparsed = Document::parse(&removed);
+    assert!(reparsed.is_valid(), "{:?}", reparsed.diagnostics());
+    assert_eq!(reparsed.body(), expected_body);
+    assert!(reparsed.discussion(A1).is_none());
+    let b2_after = reparsed.discussion(B2).unwrap();
+    let b2_before = valid.discussion(B2).unwrap();
+    assert_eq!(b2_after.stored_root, b2_before.stored_root);
+    assert_eq!(b2_after.events, b2_before.events);
+    assert_eq!(b2_after.occurrence, b2_before.occurrence);
+    assert!(String::from_utf8_lossy(&removed).contains(&definition(B2, "Second note.")));
+
+    let removed_remaining = reparsed.recover_remove(B2).unwrap();
+    assert_eq!(removed_remaining, expected_body);
+    let clean = Document::parse(&removed_remaining);
+    assert!(clean.is_valid(), "{:?}", clean.diagnostics());
+    assert_eq!(clean.body(), expected_body);
+    assert!(clean.markers().is_empty());
     assert!(clean.discussions().is_empty());
 }
 

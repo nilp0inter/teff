@@ -484,7 +484,7 @@ impl TeffMcpServer {
     /// Directly replace body byte ranges.
     #[tool(
         name = "direct_edit",
-        description = "Replace explicit body byte ranges with UTF-8 Markdown text through the shared service. Requires the current content token.",
+        description = "Replace UTF-8 body byte ranges using the current content token. Teff moves markers inside each range to the end of the replacement. If a target becomes desynchronized, use reattach.",
         annotations(
             title = "Direct edit body",
             read_only_hint = false,
