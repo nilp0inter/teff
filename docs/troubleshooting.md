@@ -225,9 +225,9 @@ Failures are returned as `invalid_input` with a message naming the field.
 ## Build and tooling problems
 
 - **Missing Tauri/GTK/WebKit pkg-config dependencies on Linux**: enter the Nix
-  devshell (`nix develop`); `flake-file.nix` adds `dbus`, `gtk3`,
-  `webkitgtk_4_1`, `libsoup_3`, `librsvg`, and `xz` on Linux. Do not hand-edit
-  `flake.nix`; regenerate it with `nix run .#write-flake`.
+  devshell (`nix develop`); the `devShells.default` definition in `flake.nix`
+  adds `dbus`, `gtk3`, `webkitgtk_4_1`, `libsoup_3`, `librsvg`, and `xz` on
+  Linux.
 - **Frontend dependency or build failure**: run `pnpm install
   --frozen-lockfile` in `crates/teff-desktop/ui`, then run Tauri from
   `crates/teff-desktop` using `ui/node_modules/.bin/tauri dev` or `tauri build`.

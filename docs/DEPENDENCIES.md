@@ -5,9 +5,8 @@ under `[workspace.dependencies]`; crate manifests should inherit them with
 `workspace = true`. Workspace MSRV is Rust 1.92 (2024 edition), set by
 `tauri` 2.13.1.
 
-The Nix devshell is generated from `flake-file.nix` by `flake-file`; the
-committed `flake.nix` must be regenerated with `nix run .#write-flake`, never
-edited by hand. The locked devshell provides Rust 1.99.1, Cargo 1.99.0,
+The Nix devshell and pre-commit hooks are defined with `flake-parts` and
+`git-hooks.nix` in `flake.nix`. The locked devshell provides Rust 1.99.1, Cargo 1.99.0,
 rust-analyzer 2026-12-07, rustfmt 1.10.0, Clippy 0.1.99, Git 2.56.1,
 Node.js 24.22.3 and pnpm 12.9.0, satisfying the MSRV.
 
@@ -69,10 +68,9 @@ pin equals the current `latest` tag.
 
 ## Tauri Linux system packages (Nix devshell)
 
-These packages are added by `flake-file.nix` only when
+These packages are added by the `devShells.default` definition in `flake.nix` only when
 `pkgs.stdenv.hostPlatform.isLinux`, alongside `pkg-config`, for the verified Tauri desktop
-build. Versions are from the locked `nixpkgs` revision; `flake.nix` is
-regenerated only with `nix run .#write-flake`.
+build. Versions are from the locked `nixpkgs` revision.
 
 | Nix attribute | Locked version | Evidence | Role and remaining custom code |
 |---|---|---|---|

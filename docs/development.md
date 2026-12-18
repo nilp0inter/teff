@@ -23,15 +23,27 @@ The devshell provides `cargo`, `rustc`, `rust-analyzer`, `rustfmt`, `clippy`,
 the JavaScript debugger. Locked tool versions and dependency pins are recorded
 in [docs/DEPENDENCIES.md](DEPENDENCIES.md).
 
-`flake.nix` is generated as `DO-NOT-EDIT` by `flake-file` from `flake-file.nix`.
-Never edit it by hand. After changing the devshell or inputs, regenerate it
-with:
+The flake uses `flake-parts` and the `git-hooks.nix` flake-parts module in
+`flake.nix`. After changing inputs, update the lock file with:
 
 ```bash
-nix run .#write-flake
+nix flake lock
 ```
 
-The flake also exposes the `write-inputs` and `write-lock` apps.
+Entering the devshell installs the `pre-commit` hook. Commit from an active
+devshell (for example through `direnv`) so the hook can find its tools and
+frontend dependencies. Run all hooks manually with:
+
+```bash
+pre-commit run --all-files
+```
+
+The hook checks Rust formatting, Clippy, workspace tests and build, fuzz
+regression tests, frontend typecheck/tests/build, and the Lean model files.
+Install frontend dependencies first with
+`pnpm install --frozen-lockfile` in `crates/teff-desktop/ui`. The A25 real-UI
+scenario is not part of the commit hook because it needs a graphical session
+and `WebKitWebDriver`.
 
 The workspace MSRV is Rust 1.92 with edition 2024. Crates inherit shared
 dependency pins from `[workspace.dependencies]` in the root `Cargo.toml` using
@@ -116,7 +128,9 @@ is `http://127.0.0.1:1420`; the built frontend is read from `ui/dist`.
 
 ## Checks and contribution gates
 
-Run these checks from the repository root inside the devshell.
+The devshell pre-commit hook runs these checks for relevant file changes.
+Run them directly from the repository root inside the devshell to reproduce
+the hook or check everything:
 
 ```bash
 cargo fmt --all -- --check

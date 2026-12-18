@@ -6,6 +6,7 @@
 /result
 /result-*
 /.direnv/
+/.pre-commit-config.yaml
 
 # Tauri / JavaScript tooling (when desktop UI is added)
 node_modules/
