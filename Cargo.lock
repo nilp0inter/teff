@@ -3764,10 +3764,14 @@ dependencies = [
 name = "teff-scenarios"
 version = "0.1.1"
 dependencies = [
+ "proptest",
+ "rmcp",
  "serde_json",
  "teff-core",
+ "teff-desktop",
  "teff-format",
  "teff-git",
+ "teff-mcp",
  "teff-merge",
  "teff-service",
  "tempfile",
@@ -3779,6 +3783,7 @@ version = "0.1.1"
 dependencies = [
  "atomic-write-file",
  "fs4",
+ "proptest",
  "serde",
  "serde_json",
  "sha1",

@@ -398,6 +398,7 @@ pub fn check_fixture_mutation(fixture: &[u8], mutation: &FixtureMutation<'_>) {
     assert_eq!(document.raw(), mutated.as_slice());
 
     let mut protected_hit = false;
+    let mut classified_valid_protected_hit = false;
     for record in original.discussions() {
         let ranges = protected
             .iter()
@@ -411,18 +412,20 @@ pub fn check_fixture_mutation(fixture: &[u8], mutation: &FixtureMutation<'_>) {
 
         if let Some(after) = document.discussion(&record.id) {
             if header_hit || metadata_hit {
-                assert!(
-                    !after.root_valid,
-                    "root was silently recomputed for {} after protected mutation {:?} at {}",
-                    record.id,
-                    mutation.op,
-                    mutation.offset
-                );
-                assert_ne!(
-                    after.stored_root, after.computed_root,
-                    "stored root equals recomputed root for {} after protected mutation",
-                    record.id
-                );
+                if !after.root_valid {
+                    assert!(
+                        !document.is_valid(),
+                        "root-invalid protected mutation produced a valid document for {}",
+                        record.id
+                    );
+                    assert_ne!(
+                        after.stored_root, after.computed_root,
+                        "stored root equals recomputed root for {} after protected mutation",
+                        record.id
+                    );
+                } else {
+                    classified_valid_protected_hit = true;
+                }
             } else if !marker_hit {
                 assert_eq!(
                     after.stored_root, record.stored_root,
@@ -444,23 +447,63 @@ pub fn check_fixture_mutation(fixture: &[u8], mutation: &FixtureMutation<'_>) {
                     "untouched root validity rotated for {}",
                     record.id
                 );
+            } else if after.root_valid {
+                // A marker-only edit can move the endpoint or desync the target.
+                // It cannot change the protected anchor identity or root.
+                classified_valid_protected_hit = true;
+                assert_eq!(
+                    after.stored_root, record.stored_root,
+                    "marker mutation changed stored root for {}",
+                    record.id
+                );
+                assert_eq!(
+                    after.computed_root, record.computed_root,
+                    "marker mutation changed computed root for {}",
+                    record.id
+                );
+                assert_eq!(
+                    after.anchor.expected_sha1, record.anchor.expected_sha1,
+                    "marker mutation changed expected digest for {}",
+                    record.id
+                );
+                assert_eq!(
+                    after.anchor.byte_length, record.anchor.byte_length,
+                    "marker mutation changed byte count for {}",
+                    record.id
+                );
             }
+        } else if document.is_valid() {
+            // A valid missing record is a whole-pair deletion, not corruption.
+            if record_protected_hit {
+                classified_valid_protected_hit = true;
+            }
+            assert!(
+                !document
+                    .markers()
+                    .iter()
+                    .any(|marker| marker.id.as_str() == record.id.as_str()),
+                "valid mutation removed only part of the marker/definition pair for {}",
+                record.id
+            );
         }
     }
 
     if protected_hit {
-        assert!(
-            !document.is_valid(),
-            "mutation {:?} at offset {} hit marker/summary/metadata but document remained valid",
-            mutation.op,
-            mutation.offset
-        );
-        assert!(
-            !document.quarantine().is_empty(),
-            "mutation {:?} at offset {} hit protected metadata without quarantine",
-            mutation.op,
-            mutation.offset
-        );
+        if document.is_valid() {
+            assert!(
+                classified_valid_protected_hit,
+                "valid protected mutation {:?} at offset {} was not classified",
+                mutation.op,
+                mutation.offset
+            );
+        } else {
+            assert!(
+                !document.quarantine().is_empty(),
+                "mutation {:?} at offset {} hit a protected region without quarantine",
+                mutation.op,
+                mutation.offset
+            );
+        }
     }
 }
 

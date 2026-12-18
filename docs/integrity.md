@@ -275,6 +275,31 @@ unchanged. `teff-mcp` tool `recover_document` validates the same inputs and
 returns the receipt; the desktop `recoveryForm.ts` rejects missing mode, actor,
 or reason before invoking the backend.
 
+## Git history oracle
+
+The scenario test `crates/teff-scenarios/tests/history_oracle.rs` compares a
+trusted base blob with the current document. It reads the base blob through
+`Git::read_document_bytes`.
+
+- Whole marker and footnote deletion leaves no current discussion or marker.
+  The history observation records deletion, not current-file corruption.
+- Identical-fragment marker movement preserves the discussion ID, root,
+  expected digest, byte count, and clean synchronized status. The oracle
+  records movement, not desynchronization.
+- Consistent unsigned root recomputation preserves current validity while the
+  protected payload or root differs from the base snapshot. A signature does
+  not establish authorship or authenticity.
+
+A history observation does not change current-file classification. A remaining
+valid document returns code 0 in both check modes after deletion. Marker
+movement with identical selected bytes remains clean and synchronized. A
+consistent unsigned root recomputation remains valid, but it does not establish
+authorship or authenticity.
+
+Git signatures remain external to Teff. Signature verification applies to a commit
+snapshot, not each review event. The caller must choose a trusted commit and
+must not treat a signature as proof of review-event authorship.
+
 ## Limitations and threat model
 
 - **SHA-1 collisions.** SHA-1 is used by approved decision D11. It is not

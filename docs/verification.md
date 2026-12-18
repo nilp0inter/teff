@@ -299,8 +299,11 @@ repositories. `crates/teff-scenarios/README.md` maps catalog IDs to test names:
   strict, multi-file severity/order, invalid metadata categories, unreadable/
   no-input dominance, read-only reporting).
 
-UI/MCP-specific scenario A25 is owned by `crates/teff-mcp/tests/handler.rs` and
-`crates/teff-desktop/tests/commands.rs` rather than stubbed in the scenario
+UI/MCP-specific scenario A25 is covered by the opt-in real-UI runner
+`crates/teff-scenarios/tests/a25_ui.rs` (`TEFF_A25_UI=1`, WebKitWebDriver
+against the real Tauri app) for comment, reply, accept/apply, and signed
+snapshot commits, plus the command-wrapper refusal tests in
+`crates/teff-scenarios/tests/channels.rs`, rather than stubbed in the scenario
 crate. Policy-dependent scenarios assert typed refusals where the policy is
 unsettled. `model/FUNCTIONAL_SCENARIOS.md` documents A01–A28, B01–B06, and B08;
 the scenario README additionally maps B07/B09 recovery/refusal cases to
@@ -360,7 +363,9 @@ scenarios_integrity tests.
   target rejection, receipt/quarantine display helpers.
 - `rendered.test.ts`: ProseMirror rendered parsing/serialization, source
   mapping, rendered edits to byte edits, UTF-8/UTF-16 conversions, anchor
-  resolution, decoration building.
+  resolution, decoration building. `fast-check` properties cover multibyte
+  parse/serialize/reparse, body-edit reconstruction, and rejection of UTF-16
+  offsets inside surrogate pairs.
 - `decorations.test.ts`, `edits.test.ts`, `offsets.test.ts`,
   `semanticPlan.test.ts`, `transactions.test.ts`, and `fixtures.ts` cover
   decoration specs, body edit computation, offset boundaries, semantic plan
@@ -407,19 +412,22 @@ corpus preserves event laws.
 smoke runs used `cargo-fuzz` with `--sanitizer none` and `RUSTC_BOOTSTRAP=1`.
 Those smoke runs are not the checked proof; deterministic regression tests are.
 
-## Historical verification results
+## Local verification results
 
-These results describe an earlier local run, not the current revision.
-For results by revision, see the [CI runs](https://github.com/nilp0inter/teff/actions/workflows/ci.yml).
+These results describe the latest local run, not a CI run. For results by
+revision, see the [CI runs](https://github.com/nilp0inter/teff/actions/workflows/ci.yml).
 
 - All five Lean 4 model files (`model/Integrity.lean`, `model/Merkle.lean`,
-  `model/Recovery.lean`, `model/Review.lean`, `model/Selection.lean`) exited 0.
+  `model/Recovery.lean`, `model/Review.lean`, `model/Selection.lean`) checked
+  with Lean 4.35.0 (only existing linter warnings).
 - `cargo fmt --all -- --check` passed.
-- `cargo clippy --workspace --all-targets -- -D warnings` passed.
-- `cargo test --workspace` passed with 196 tests.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
+- `cargo test --workspace --locked` passed with 261 tests (0 failed).
+- `TEFF_A25_UI=1 cargo test -p teff-scenarios --test a25_ui -- --nocapture
+  --test-threads=1` passed with 4 real-UI tests.
 - Frontend `pnpm typecheck`, `pnpm test`, and `pnpm build` passed; the test run
-  reported 54 passed tests.
-- Fuzz regression tests passed with 8 tests.
+  reported 111 passed tests.
+- Fuzz regression tests passed with 15 tests.
 - Clean-copy checks passed for `pnpm install --frozen-lockfile`,
   `pnpm build`, and `cargo check --workspace` after adding `dbus`, `xz`, and
   `librsvg` to the devshell.
@@ -433,14 +441,20 @@ For results by revision, see the [CI runs](https://github.com/nilp0inter/teff/ac
   restore-from-commit bytes, audit event shape/timestamp, or format-level
   malformed-XML/unambiguous-span/clean-reparse rules; those rely on Rust tests.
 - Whole marker+footnote deletion and identifier-fragment marker movement cannot
-  be detected by current-file validation; trusted Git history comparison is
-  not implemented as a verification model/test oracle in these suites.
-- Git signing identity, key trust, branch protection, and remote policy are
-  delegated to external Git/config and are tested only with temporary local
-  repositories and SSH signing keys.
-- The UI/MCP equivalence claim is tested through shared service calls and
-  crate-specific integration tests, not a formal proof or exhaustive automated
-  UI-vs-MCP matrix.
+  be detected by current-file validation; they are observed only by the
+  test-level history oracle in `crates/teff-scenarios/tests/history_oracle.rs`,
+  which compares a trusted base blob with the current document. There is no
+  Lean history model.
+- Git signing identity, key trust, branch protection, credentials, hooks, and
+  remote policy are delegated to external Git/config. Teff's own main-only and
+  clean-worktree guards are covered by
+  `scenarios_integrity::b06_main_only_workflows_refuse_feature_branch`,
+  `teff-mcp` handler tests, and `teff-service` property tests using temporary
+  local repositories and SSH signing keys.
+- The UI/MCP equivalence claim is tested through the paired channel tests in
+  `channels.rs`, the opt-in real-UI framework test in `a25_ui.rs` (run in CI
+  under Xvfb by the `a25-ui` job), and crate-specific integration tests. It is
+  not a formal proof or exhaustive matrix of every rendered control.
 - The `TEST_PLAN.md` adversarial matrix and metamorphic relations are normative
-  specifications; not every cell/relation has a dedicated test, though many are
-  represented in property tests, fixtures, fuzz oracles, and integration tests.
+  specifications mapped to property, fixture, fuzz, and integration tests;
+  individual cells may share one test rather than each having its own.

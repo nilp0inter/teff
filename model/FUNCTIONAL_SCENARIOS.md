@@ -152,11 +152,14 @@ or MCP operations, **X** external editor or ordinary filesystem change.
 - Expected: All files remain byte-identical; no metadata repair, hash update, signing, or commit occurs; every input appears in the report with reason and available location/discussion.
 - Links: CI-01, CI-02, INT-04.
 
-### A25 — UI and MCP have the same domain result
-- Setup: Same valid revision, actor, authorization, and review action (comment, reply, accept, or apply), including a stale-revision and corrupt-target comparison.
-- Actions: H performs the action in the editor; A performs it through MCP on an identical copy.
-- Expected: Resulting body B, public view, discussion/proposal status, affected roots/conflicts, refusals, and commit eligibility are identical; channel/actor UI differences do not alter domain gating.
-- Links: INT-01, INT-02, DOC-01, PUB-02, REV-04, REV-05.
+### A25 — Rendered UI and MCP have the same domain result
+- Setup: Identical copies start at the same valid revision with the same actor and review action (comment, reply, accept, or apply), including stale-revision and corrupt-target comparisons.
+- Actions: H performs the action through the rendered desktop UI; A invokes the corresponding MCP operation on an identical copy.
+- Expected: Body B, public Markdown, semantic discussion and proposal state, conflicts, root presence and integrity, stable roots, refusals, and commit eligibility match.
+- Exceptions: UUIDv7-generated IDs, event ordering, event-order-dependent summaries, dynamic root digests, and adapter error envelopes are normalized or asserted separately.
+- Verification: Rendered-UI equivalence for comment, reply, accept/apply, and signed snapshot commits is automated by `crates/teff-scenarios/tests/a25_ui.rs` (real Tauri/WebKitGTK window through WebKitWebDriver; the `a25-ui` CI job runs it under Xvfb). The same real-UI suite covers corrupt-target refusal, the direct-edit anchor exception, and external-change reload with MCP stale-token refusal. The paired command-wrapper tests in `channels.rs` cover the paired stale-revision and corrupt-target refusal matrix.
+- Exception: Desktop `direct_edit` uses `desktop_direct_edit`; MCP uses `direct_edit`. Their anchor behavior differs intentionally and is asserted in both the real-UI and command-wrapper tests.
+- Links: `a25_ui.rs` real-UI scenarios (`a25_real_ui_paired_comment_reply_accept_apply_matches_mcp`, `a25_real_ui_corrupt_target_refusal_matches_mcp`, `a25_real_ui_direct_edit_anchor_matches_documented_exception`, `a25_real_ui_reloads_external_change_and_never_reuses_a_stale_token`); `channels.rs` A25 command-wrapper tests; INT-01, INT-02, DOC-01, PUB-02, REV-04, REV-05.
 
 ### A26 — Raw preservation and public Markdown view
 - Setup: Document containing a Teff marker, summary, hidden metadata, ordinary Markdown, and ordinary footnotes.
@@ -164,58 +167,72 @@ or MCP operations, **X** external editor or ordinary filesystem change.
 - Expected: Public view shows markers and human-readable footnote text but no machine metadata; body B removes Teff markers/footnotes/summaries, retains ordinary bytes/footnotes, and needs no rendered normalization; viewing changes no bytes; external ordinary edit does not rewrite any expectation.
 - Links: PUB-01, PUB-02, SEL-01, INT-04, DOC-01.
 
+### B08 — CI diagnostic locations and process details
+- Setup: Valid Markdown, an aliased path, repeated invalid input, and a missing path.
+- Actions: Run `teff check` in default and strict modes with the paths in forward and reverse order.
+- Expected: Reports preserve argument order and display spelling, including aliases and repeats. Read errors dominate and produce exit 2; invalid input produces exit 1; clean input produces exit 0. Stdout contains the complete ordered report. Stderr is empty for these check reports. Locations are printed when the diagnostic defines a span.
+- Links: `channels::generated_checks_are_read_only_and_preserve_input_order`, `crates/teff-cli/tests/cli.rs::b08_process_preserves_argument_order_alias_display_and_exit_codes`, CI-01, CI-02, CI-03, CI-05.
+
 ### A27 — Explicit recovery of a damaged document
 - Setup: Document with an isolated corrupt discussion, current content token, trusted commit history, and non-empty actor and reason values.
 - Actions: H/A runs explicit recovery through the service, the MCP tool `recover_document`, or desktop recovery controls with one selected mode.
 - Expected: Recovery has no default mode. Each request requires the current content token and non-empty actor and reason. Restore validates historical bytes and overwrites the document. Remove requires unambiguous spans, preserves all other bytes, and produces a clean result. Accept appends a `recover` audit event and recomputes the root. The receipt records the selected mode, target, actor, reason, and remaining quarantine.
-- Links: model/Recovery.lean, INT-01, INT-03, INT-05.
+- Links: `channels::a27_recovery_receipt_preserves_quarantine_after_two_corruptions`; B07 implementation group; model/Recovery.lean, INT-01, INT-03, INT-05.
 
 ### A28 — Invalid recovery is refused without repair
 - Setup: Corrupt or ambiguous document with missing actor or reason, missing mode, or stale content token, plus malformed metadata and an intact-root case.
 - Actions: H/A submits each invalid recovery request through the service, MCP, or desktop controls.
 - Expected: Recovery refuses missing mode, empty actor or reason, and stale or missing content token. Restore refuses invalid historical bytes. Remove and accept refuse ambiguous boundaries or malformed metadata. Accept refuses an intact root. Refusals preserve document bytes and quarantine state. Ordinary edits do not repair corrupt records.
-- Links: model/Recovery.lean, INT-02, INT-03, INT-05.
+- Links: `channels::a28_ambiguous_boundaries_refuse_recovery_without_repair`, `channels::a28_intact_root_accept_is_refused_without_repair`, `channels::a28_invalid_historical_restore_is_refused_by_all_channels`; B07 implementation group; model/Recovery.lean, INT-02, INT-03, INT-05.
 
-## Unsettled-policy or unverified-provenance scenarios
+## Policy-dependent and provenance-limited scenarios
+
+These scenarios have no product-selected winner or automatic policy. The tests
+assert the documented typed refusal or preservation behavior, not a chosen
+outcome. External Git policy remains outside Teff.
 
 ### B01 — Opposed verdicts on one proposal
 - Setup: Independent histories contain both acceptance and rejection/withdrawal for the same version, with no ordering rule chosen.
 - Actions: H/A merges histories and inspects the proposal.
 - Expected: Only the recorded histories/contributors are asserted; no winner, supersession, or automatic resolution is promised until policy is chosen.
-- Links: Not verified — opposed verdicts; REV-03, REV-05.
+- Links: `scenarios_integrity::b01_opposed_verdicts_are_refused_as_unsettled_policy`; REV-03, REV-05.
 
 ### B02 — Partial overlap application
 - Setup: Two discussions/effects partially overlap the same target range, without an explicit overlap policy.
 - Actions: H/A accepts or applies one effect and inspects the other discussion.
 - Expected: Preservation of the other record/raw bytes and any resulting desync may be asserted, but which discussion owns the overlap or whether acceptance is allowed is not fixed.
-- Links: Not verified — partial overlaps; DOC-01, INT-04.
+- Links: `scenarios_integrity::b02_partial_overlap_application_has_typed_refusal`; DOC-01, INT-04.
 
 ### B03 — Publication cleanup versus concurrent reply
 - Setup: One actor performs publication cleanup while an independent unseen reply is created concurrently.
 - Actions: H/A combines cleanup and reply in either order.
 - Expected: No outcome is fixed beyond preserving discoverable history; whether cleanup wins, aborts, or reopens is a policy decision.
-- Links: Not verified — cleanup versus reply; REV-02.
+- Links: `scenarios_integrity::b03_cleanup_versus_concurrent_reply_is_typed_refusal`; REV-02.
 
 ### B04 — Merge without common-base or independence evidence
 - Setup: Branch histories are combined without trusted evidence of a common base or independent changes.
 - Actions: H/A merges and requests conflict/supersession observations.
 - Expected: Conflict, supersession, and identical-effect conclusions are withheld unless the caller supplies the required provenance assumptions.
-- Links: Not verified — independence and common-base provenance; REV-05.
+- Links: `scenarios_integrity::b04_merge_without_provenance_is_typed_refusal`; REV-05.
 
 ### B05 — Git signatures, history, and whole-pair deletion
 - Setup: A signed commit exists; or an entire Teff marker+footnote pair was removed compared with a trusted earlier snapshot.
 - Actions: H/A inspects current files, signature, and history.
 - Expected: Teff current-file checks cannot prove historical absence or intent; a valid signature does not establish review authorship or metadata validity; Git verification remains external.
-- Links: Not verified — Git signature/history and complete deletion; REV-01, INT-03.
+- Links: `scenarios_integrity::b05_signatures_and_whole_pair_deletion_do_not_prove_teff_validity`, `history_oracle::history_oracle_records_whole_pair_deletion`, `history_oracle::history_oracle_records_identical_fragment_marker_movement`, `history_oracle::history_oracle_distinguishes_unsigned_root_recomputation_from_authenticity`; REV-01, INT-03.
 
 ### B06 — Main-only Teff workflows under remote policy
 - Setup: Local commits/conflicts exist, a non-`main` branch is active, and remote authorization/branch protection varies.
 - Actions: H/A invokes Teff commit/push/merge from a non-`main` branch and from `main`; also attempts remote operations under differing trust/protection policies.
-- Expected: Teff's own commit/push/merge operations target `main` and refuse or clearly prevent other-branch workflows; remote authorization, branch protection, and signature trust remain external.
-- Links: Unsettled only for remote policy/provenance; INT-02, REV-05.
+- Expected: Teff's own commit/push/merge operations target `main` and refuse or clearly prevent other-branch workflows. Remote authorization, branch protection, credentials, hooks, and signature trust remain external.
+- Links: `scenarios_integrity::b06_main_only_workflows_refuse_feature_branch`; INT-02, REV-05. Remote policy stays external.
 
-### B08 — CI diagnostic locations and process details
-- Setup: Invalid files with aliased paths, repeated paths, and multiple issues whose location/discussion identification varies.
-- Actions: H/A runs CI and compares reports across path orderings and aliases.
-- Expected: Status aggregation and read-error dominance still apply, but report ordering, exact location text, path normalization, and process exit-code presentation remain unverified CLI behavior.
-- Links: Not verified — diagnostics/process; CI-01, CI-02, CI-03, CI-05.
+## Implementation groups
+
+### B07 — Recovery mechanisms
+- Scope: Group the service, MCP, and desktop recovery tests for A27 and A28.
+- Links: `scenarios_integrity::b07_*`; `channels::a27_*`; `channels::a28_*`.
+
+### B09 — Explicit recovery policy
+- Scope: Group tests that ordinary operations remain refused until explicit recovery and a guarded commit.
+- Links: `scenarios_integrity::b09_ordinary_operations_refused_until_explicit_recovery_commits`; A27 and A28.

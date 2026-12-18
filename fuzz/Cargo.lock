@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "teff-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "teff-merkle",
  "uuid",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "teff-format"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pulldown-cmark",
  "quick-xml",
@@ -505,11 +505,11 @@ dependencies = [
 
 [[package]]
 name = "teff-git"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "teff-merge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "diffy",
  "teff-core",
@@ -518,14 +518,14 @@ dependencies = [
 
 [[package]]
 name = "teff-merkle"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sha1",
 ]
 
 [[package]]
 name = "teff-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "atomic-write-file",
  "fs4",

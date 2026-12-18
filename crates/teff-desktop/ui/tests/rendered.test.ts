@@ -2,9 +2,11 @@ import type { Node as ProseMirrorNode } from "prosemirror-model";
 import { setBlockType, toggleMark } from "prosemirror-commands";
 import { wrapInList } from "prosemirror-schema-list";
 import { EditorState, TextSelection } from "prosemirror-state";
+import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import type { AnchorView, BodyEdit } from "../src/api/types";
+import { createDemoBackend } from "../src/api/demoBackend";
 import { buildDecorationSet, buildRenderedDecorationSet } from "../src/editor/decorations";
 import { computeBodyEdits } from "../src/editor/edits";
 import {
@@ -24,6 +26,14 @@ import { discussionOf, documentOf, proposalOf } from "./fixtures";
 const DISCUSSION_ID = "0190a5e0-0000-7000-8000-0000000000a1";
 const PROPOSAL_ID = "0190a5e0-0000-7000-8000-0000000000f1";
 const OCCURRENCE_ID = "0190a5e0-0000-7000-8000-0000000000c1";
+
+const unicodeFragment = fc.constantFrom("a", "😀", "e\u0301", "漢");
+const unicodeText = fc
+  .array(unicodeFragment, { minLength: 1, maxLength: 12 })
+  .map((parts) => parts.join(""));
+const multilineUnicodeText = fc
+  .array(unicodeText, { minLength: 1, maxLength: 4 })
+  .map((parts) => parts.join("\n\n"));
 
 function findTextRange(
   doc: ProseMirrorNode,
@@ -705,6 +715,161 @@ describe("rendered schema export", () => {
   it("exposes CommonMark nodes and marks", () => {
     expect(RENDERED_SCHEMA.nodes.heading).toBeDefined();
     expect(RENDERED_SCHEMA.marks.strong).toBeDefined();
+  });
+});
+
+describe("rendered generated Unicode properties", () => {
+  it("round-trips multibyte Markdown through parse, serialize, and reparse", () => {
+    fc.assert(
+      fc.property(multilineUnicodeText, (body) => {
+        const doc = parseRenderedMarkdown(body);
+        const serialized = serializeRenderedMarkdown(doc);
+        const reparsed = parseRenderedMarkdown(serialized);
+        expect(reparsed.eq(doc)).toBe(true);
+        expect(serializeRenderedMarkdown(reparsed)).toBe(serialized);
+      }),
+    );
+  });
+
+  it("reconstructs generated body edits without corrupting multibyte text", () => {
+    fc.assert(
+      fc.property(
+        fc.tuple(multilineUnicodeText, multilineUnicodeText),
+        ([oldBody, newBody]) => {
+          const edits = computeBodyEdits(oldBody, newBody);
+          expect(applyBodyEdits(oldBody, edits)).toBe(newBody);
+        },
+      ),
+    );
+  });
+
+  it("rejects generated UTF-16 offsets inside surrogate pairs", () => {
+    fc.assert(
+      fc.property(
+        fc.tuple(
+          multilineUnicodeText,
+          fc.constantFrom("😀", "🚀", "🧪"),
+          multilineUnicodeText,
+        ),
+        ([before, emoji, after]) => {
+          const body = before + emoji + after;
+          expect(utf16OffsetToUtf8(body, before.length + 1)).toBeNull();
+          const start = utf16OffsetToUtf8(body, before.length);
+          const end = utf16OffsetToUtf8(
+            body,
+            before.length + emoji.length,
+          );
+          expect(start).not.toBeNull();
+          expect(end).not.toBeNull();
+          expect(
+            decodeUtf8(encodeUtf8(body).slice(start!, end!)),
+          ).toBe(emoji);
+        },
+      ),
+    );
+  });
+});
+
+describe("demo backend public view projection", () => {
+  it("keeps Teff markers and human summaries while hiding private metadata", async () => {
+    const backend = createDemoBackend();
+    const created = await backend.createDocument(
+      "/workspace/acme-docs/public-view.md",
+      "Hello public world\n",
+    );
+    const view = await backend.addComment(
+      created.path,
+      created.content_token,
+      {
+        actor: "Elena",
+        start: 0,
+        end: 5,
+        text: "Keep this note public",
+      },
+    );
+    const discussion = view.discussions[0]!;
+    const marker = `[^teff-${discussion.id}]`;
+
+    expect(view.public_markdown).toContain(marker);
+    expect(view.public_markdown).toContain(
+      `${marker}: ${discussion.summary}`,
+    );
+    expect(view.public_markdown).toContain(
+      "Comment by Elena: Keep this note public",
+    );
+
+    for (const hidden of [
+      "<details>",
+      "<summary>Teff metadata</summary>",
+      "<teff-review",
+      discussion.anchor.expected_sha1,
+      discussion.occurrence,
+      discussion.root!,
+    ]) {
+      expect(view.public_markdown).not.toContain(hidden);
+    }
+  });
+
+  it("preserves generated public text and hides private metadata", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.tuple(multilineUnicodeText, unicodeText, unicodeText),
+        async ([body, summary, comment]) => {
+          const backend = createDemoBackend();
+          const created = await backend.createDocument(
+            "/workspace/acme-docs/public-view-property.md",
+            body,
+          );
+          const bodyBytes = encodeUtf8(body).length;
+          const commented = await backend.addComment(
+            created.path,
+            created.content_token,
+            {
+              actor: "Elena",
+              start: 0,
+              end: bodyBytes,
+              text: comment,
+            },
+          );
+          const view = await backend.addSuggestion(
+            commented.path,
+            commented.content_token,
+            {
+              actor: "Elena",
+              start: 0,
+              end: bodyBytes,
+              replacement: summary,
+              reason: summary,
+              comment: null,
+            },
+          );
+
+          expect(view.discussions).toHaveLength(2);
+          const expectedSummaries = [
+            `Comment by Elena: ${comment}`,
+            `Suggestion by Elena: ${summary}`,
+          ];
+          for (const [index, discussion] of view.discussions.entries()) {
+            const marker = `[^teff-${discussion.id}]`;
+            const expectedSummary = expectedSummaries[index]!;
+            expect(view.public_markdown).toContain(marker);
+            expect(view.public_markdown).toContain(
+              `${marker}: ${expectedSummary}`,
+            );
+            for (const hidden of [
+              "<details>",
+              "<summary>Teff metadata</summary>",
+              "<teff-review",
+              discussion.anchor.expected_sha1,
+              discussion.occurrence,
+              discussion.root!,
+            ]) {
+              expect(view.public_markdown).not.toContain(hidden);
+            }
+          }
+        },
+      ),
+    );
   });
 });
 

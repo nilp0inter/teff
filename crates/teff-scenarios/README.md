@@ -1,8 +1,8 @@
 # Teff functional scenario suite
 
 Black-box executable coverage for `model/FUNCTIONAL_SCENARIOS.md`, driven
-through the final `teff-service`, `teff-format`, `teff-core`, `teff-git`, and
-`teff-merge` APIs with temporary documents and signed temporary Git repos.
+through the final service, format, core, Git, merge, MCP, and desktop command
+APIs with temporary documents and signed temporary Git repos.
 
 Run with:
 
@@ -10,8 +10,9 @@ Run with:
 direnv exec . cargo test -p teff-scenarios
 ```
 
-UI/MCP-specific scenarios are intentionally owned by their crates rather than
-stubbed here. Policy-dependent scenarios assert the documented typed refusal.
+Paired channel tests use command wrappers unless noted; `tests/a25_ui.rs`
+drives the real Tauri/WebKitGTK desktop window through WebKitWebDriver.
+Policy-dependent scenarios assert the documented typed refusal.
 
 ## Coverage map
 
@@ -41,14 +42,62 @@ stubbed here. Policy-dependent scenarios assert the documented typed refusal.
 | A22 | CI rejects invalid Teff metadata | `scenarios_ci::a22_ci_rejects_all_invalid_metadata_categories` |
 | A23 | CI unreadable/no-input dominance | `scenarios_ci::a23_ci_unreadable_and_no_input_errors_dominate` |
 | A24 | CI read-only reports every input | `scenarios_ci::a24_ci_is_read_only_and_reports_every_input` |
-| A25 | UI and MCP same domain result | External: `crates/teff-mcp/tests/handler.rs` and `crates/teff-desktop/tests/commands.rs` |
+| A25 | Rendered UI and MCP same domain result | `a25_ui::a25_real_ui_paired_comment_reply_accept_apply_matches_mcp`, `a25_ui::a25_real_ui_corrupt_target_refusal_matches_mcp`, `a25_ui::a25_real_ui_direct_edit_anchor_matches_documented_exception`, `a25_ui::a25_real_ui_reloads_external_change_and_never_reuses_a_stale_token` (real Tauri/WebKitGTK UI via WebKitWebDriver, run in the `a25-ui` CI job); `channels::a25_paired_comment_reply_accept_and_apply_match_domain_state`, `channels::a25_paired_stale_revision_and_corrupt_target_refusals_match`, `channels::a25_direct_edit_channels_keep_their_documented_anchor_difference` |
 | A26 | Raw preservation and public Markdown | `scenarios_edit::a26_raw_preservation_and_public_markdown_view` |
+| A27 | Explicit recovery of a damaged document | `channels::a27_recovery_receipt_preserves_quarantine_after_two_corruptions`; implementation group `scenarios_integrity::b07_*` |
+| A28 | Invalid recovery is refused without repair | `channels::a28_ambiguous_boundaries_refuse_recovery_without_repair`, `channels::a28_intact_root_accept_is_refused_without_repair`, `channels::a28_invalid_historical_restore_is_refused_by_all_channels`; implementation group `scenarios_integrity::b07_*` |
 | B01 | Opposed verdicts on one proposal | `scenarios_integrity::b01_opposed_verdicts_are_refused_as_unsettled_policy` |
 | B02 | Partial overlap application | `scenarios_integrity::b02_partial_overlap_application_has_typed_refusal` |
 | B03 | Publication cleanup versus reply | `scenarios_integrity::b03_cleanup_versus_concurrent_reply_is_typed_refusal` |
 | B04 | Merge without common-base provenance | `scenarios_integrity::b04_merge_without_provenance_is_typed_refusal` |
 | B05 | Git signatures, history, whole-pair deletion | `scenarios_integrity::b05_signatures_and_whole_pair_deletion_do_not_prove_teff_validity` |
 | B06 | Main-only workflows under remote policy | `scenarios_integrity::b06_main_only_workflows_refuse_feature_branch` |
-| B07 | Recovery authorization and mechanism | `scenarios_integrity::b07_recovery_restore_from_commit_and_post_recovery_commit`, `scenarios_integrity::b07_recovery_remove_discussion_preserves_unrelated_and_commits`, `scenarios_integrity::b07_recovery_accept_current_bytes_adds_audit_and_commits`, `scenarios_integrity::b07_recovery_requires_actor_reason_and_explicit_mode`, `scenarios_integrity::b07_recovery_refuses_malformed_xml_and_bad_targets`, `scenarios_integrity::b07_recovery_atomic_failure_preserves_original_bytes` |
-| B08 | CI locations and process details | `scenarios_integrity::b08_ci_aliases_and_repeated_inputs_preserve_status_aggregation` |
-| B09 | Explicit recovery policy | `scenarios_integrity::b09_ordinary_operations_refused_until_explicit_recovery_commits` |
+| B07 | Implementation group: recovery authorization and mechanism | `scenarios_integrity::b07_recovery_restore_from_commit_and_post_recovery_commit`, `scenarios_integrity::b07_recovery_remove_discussion_preserves_unrelated_and_commits`, `scenarios_integrity::b07_recovery_accept_current_bytes_adds_audit_and_commits`, `scenarios_integrity::b07_recovery_requires_actor_reason_and_explicit_mode`, `scenarios_integrity::b07_recovery_refuses_malformed_xml_and_bad_targets`, `scenarios_integrity::b07_recovery_atomic_failure_preserves_original_bytes` |
+| B08 | CI locations and process details | `channels::generated_checks_are_read_only_and_preserve_input_order`, `crates/teff-cli/tests/cli.rs::b08_process_preserves_argument_order_alias_display_and_exit_codes`, `scenarios_integrity::b08_ci_aliases_and_repeated_inputs_preserve_status_aggregation` |
+| B09 | Implementation group: explicit recovery policy | `scenarios_integrity::b09_ordinary_operations_refused_until_explicit_recovery_commits` |
+
+B07 and B09 are implementation groups for the recovery behaviors in A27 and A28.
+
+## Channel scope and exceptions
+
+A25 requires rendered-UI and MCP equivalence for identical copies, including
+stale-revision and corrupt-target cases.
+
+`tests/a25_ui.rs` drives the real Tauri/WebKitGTK desktop window through
+`WebKitWebDriver` (no desktop command wrappers and no human interaction) and
+pairs comment, reply, accept/apply, and signed snapshot commits with the same
+MCP tool calls on an identical repository copy. It also covers, in the real
+UI:
+
+- corrupt-target refusal: the quarantine banner, a refused `Save Snapshot`
+  leaving bytes and HEAD unchanged, and the matching MCP `domain_refusal` and
+  `validation_error`;
+- the direct-edit anchor exception: the rendered editor's direct edit keeps the
+  discussion synchronized while MCP `direct_edit` desyncs it, with equal body
+  bytes;
+- external-change reload and stale refusal: the desktop watcher reloads an MCP
+  mutation so the UI never reuses the old token, and MCP still rejects that
+  stale token with `stale_content_token` without mutating bytes.
+
+The suite is opt-in locally because it needs a graphical session and a built
+desktop binary; the `a25-ui` CI job runs the same suite under Xvfb with
+`DBus`, `WebKitWebDriver`, and the Vite dev server:
+
+```sh
+cargo build -p teff-desktop
+TEFF_A25_UI=1 cargo test -p teff-scenarios --test a25_ui -- --nocapture --test-threads=1
+```
+
+It starts its own Vite dev server when port 1420 is not served, uses a fresh
+WebView data directory per run, and kills the app and driver processes on exit.
+
+The paired command-wrapper tests remain in `channels.rs` and compare body,
+public Markdown, semantic discussion and proposal state, conflicts, root
+presence and integrity, stable roots, refusals, and commit eligibility,
+including the paired stale-revision and corrupt-target refusal matrix. UUIDv7
+generated IDs, event ordering, event-order-dependent summaries, dynamic root
+digests, and adapter error envelopes are normalized or asserted separately.
+The desktop `direct_edit` command uses `desktop_direct_edit`; MCP uses
+`direct_edit`. Their anchor behavior is an intentional exception.
+Remote authorization, branch protection, credentials, hooks, and signature
+trust remain external limitations.

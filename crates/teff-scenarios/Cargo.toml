@@ -14,3 +14,7 @@ teff-merge = { path = "../teff-merge" }
 teff-service = { path = "../teff-service" }
 serde_json.workspace = true
 tempfile.workspace = true
+proptest.workspace = true
+rmcp.workspace = true
+teff-mcp = { path = "../teff-mcp" }
+teff-desktop = { path = "../teff-desktop" }

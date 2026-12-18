@@ -132,6 +132,17 @@ fn clean_input(kind: u8) -> CheckInput {
     }
 }
 
+fn assert_unchanged_refusal(
+    state: &State,
+    before: &State,
+    result: Result<State, DomainError>,
+    expected: DomainError,
+) {
+    assert_eq!(result, Err(expected));
+    assert_eq!(state, before);
+    assert_eq!(state.revision, before.revision);
+}
+
 // PUB-01, PUB-02: marker-only body projection and hidden metadata invisibility.
 proptest! {
     #[test]
@@ -246,6 +257,327 @@ proptest! {
         prop_assert_eq!(history.proposal_verdict(&u), ProposalVerdict::Decided(DecisionKind::Accept));
         prop_assert_eq!(history.proposal_verdict(&v), ProposalVerdict::Pending);
         prop_assert!(!history.is_decided(&v));
+    }
+}
+
+// REV-02: reply identity, arbitrary seen sets, and thread-local resolution.
+proptest! {
+    #[test]
+    fn prop_rev_02_reply_identity_and_resolution(
+        reply_count in 2usize..5,
+        actor in "[a-z]{1,8}",
+        seen_flags in prop::collection::vec(any::<bool>(), 5..6),
+        seen_noise in prop::collection::btree_set(400u64..410, 0..5),
+    ) {
+        let first = did(1);
+        let second = did(2);
+        let actor_id = ActorId::new(actor.clone());
+        let anchor = Anchor::for_fragment(0, b"");
+        let shared = version(50, 1, 0, 7, anchor.clone(), b"shared");
+        let other = version(51, 2, 0, 7, anchor, b"shared");
+        prop_assert_eq!(shared.occurrence, other.occurrence);
+
+        let mut history = History::new();
+        history
+            .insert(SubmittedEvent::propose(
+                eid(12),
+                ActorId::new(actor.clone()),
+                shared.clone(),
+                "shared",
+            ))
+            .unwrap();
+        history
+            .insert(SubmittedEvent::propose(
+                eid(13),
+                ActorId::new(actor.clone()),
+                other.clone(),
+                "other",
+            ))
+            .unwrap();
+        history
+            .insert(accept_event(10, &actor, shared, BTreeSet::new()))
+            .unwrap();
+        history
+            .insert(accept_event(11, &actor, other, BTreeSet::new()))
+            .unwrap();
+
+        let mut reply_ids = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for (index, is_seen) in seen_flags.iter().take(reply_count).enumerate() {
+            let reply_id = eid(100 + index as u64);
+            reply_ids.insert(reply_id);
+            if *is_seen {
+                seen.insert(reply_id);
+            }
+            history
+                .insert(SubmittedEvent::reply(
+                    reply_id,
+                    ActorId::new(actor.clone()),
+                    first,
+                    format!("reply {index}"),
+                ))
+                .unwrap();
+        }
+        for noise in seen_noise {
+            seen.insert(eid(noise));
+        }
+        history
+            .insert(SubmittedEvent::resolve(
+                eid(200),
+                ActorId::new(actor.clone()),
+                Resolution::new(first, seen),
+            ))
+            .unwrap();
+
+        prop_assert_eq!(&history.replies_for(first), &reply_ids);
+        prop_assert_eq!(history.replies_for(first).len(), reply_count);
+        for reply_id in &reply_ids {
+            prop_assert_eq!(history.get(*reply_id).unwrap().actor(), &actor_id);
+        }
+
+        // A complete seen set preserves resolution; any unseen reply reopens it.
+        let all_seen = seen_flags[..reply_count].iter().all(|seen| *seen);
+        let expected = if all_seen {
+            ThreadStatus::Resolved
+        } else {
+            ThreadStatus::Reopened
+        };
+        prop_assert_eq!(history.thread_status(first), expected);
+
+        history
+            .insert(SubmittedEvent::reply(
+                eid(300),
+                ActorId::new(actor),
+                second,
+                "other thread",
+            ))
+            .unwrap();
+        prop_assert_eq!(history.thread_status(first), expected);
+        prop_assert_eq!(history.thread_status(second), ThreadStatus::Open);
+
+        let late_reply = eid(301);
+        history
+            .insert(SubmittedEvent::reply(
+                late_reply,
+                ActorId::new("late"),
+                first,
+                "late same-thread reply",
+            ))
+            .unwrap();
+        prop_assert!(history.replies_for(first).contains(&late_reply));
+        prop_assert_eq!(history.thread_status(first), ThreadStatus::Reopened);
+    }
+}
+
+// REV-03: supersession requires every stated condition and never invents a reject.
+proptest! {
+    #[test]
+    fn prop_rev_03_supersession_conditions(
+        seen_target in any::<bool>(),
+        same_occurrence in any::<bool>(),
+        same_effect in any::<bool>(),
+        decided in any::<bool>(),
+        seen_noise in prop::collection::btree_set(0u64..8, 0..5),
+    ) {
+        let anchor = Anchor::for_fragment(0, b"");
+        let target = version(20, 1, 0, 10, anchor.clone(), b"target");
+        let accepted_effect: &[u8] = if same_effect {
+            b"target"
+        } else {
+            b"accepted"
+        };
+        let accepted = version(
+            21,
+            1,
+            1,
+            if same_occurrence { 10 } else { 11 },
+            anchor,
+            accepted_effect,
+        );
+        let mut seen: BTreeSet<ProposalVersion> = seen_noise
+            .iter()
+            .map(|id| {
+                version(
+                    100 + *id,
+                    2,
+                    0,
+                    12,
+                    Anchor::for_fragment(0, b""),
+                    b"noise",
+                )
+            })
+            .collect();
+        if seen_target {
+            seen.insert(target.clone());
+        }
+        let mut events = vec![
+            SubmittedEvent::propose(
+                eid(30),
+                ActorId::new("alice"),
+                target.clone(),
+                "target",
+            ),
+            SubmittedEvent::propose(
+                eid(31),
+                ActorId::new("alice"),
+                accepted.clone(),
+                "accepted",
+            ),
+            accept_event(32, "bob", accepted, seen),
+        ];
+        if decided {
+            events.push(SubmittedEvent::decide(
+                eid(33),
+                ActorId::new("bob"),
+                target.clone(),
+                DecisionKind::Withdraw,
+                BTreeSet::new(),
+            ));
+        }
+        let history = History::from_events(events).unwrap();
+        let expected = seen_target && same_occurrence && !same_effect && !decided;
+        prop_assert_eq!(history.is_decided(&target), decided);
+        prop_assert_eq!(history.is_superseded(&target), expected);
+        prop_assert!(!history.is_rejected(&target));
+        if decided {
+            prop_assert_eq!(
+                history.proposal_verdict(&target),
+                ProposalVerdict::Decided(DecisionKind::Withdraw)
+            );
+        } else {
+            prop_assert_eq!(history.proposal_verdict(&target), ProposalVerdict::Pending);
+        }
+    }
+
+    #[test]
+    fn prop_rev_03_reject_only_is_not_supersession(
+        effect in prop::collection::vec(any::<u8>(), 0..8),
+    ) {
+        let target = version(40, 1, 0, 10, Anchor::for_fragment(0, b""), &effect);
+        let mut seen = BTreeSet::new();
+        seen.insert(target.clone());
+        let history = History::from_events([
+            SubmittedEvent::propose(
+                eid(40),
+                ActorId::new("alice"),
+                target.clone(),
+                "target",
+            ),
+            SubmittedEvent::decide(
+                eid(41),
+                ActorId::new("bob"),
+                target.clone(),
+                DecisionKind::Reject,
+                seen,
+            ),
+        ])
+        .unwrap();
+        prop_assert!(!history.is_superseded(&target));
+        prop_assert!(history.is_rejected(&target));
+        prop_assert_eq!(
+            history.proposal_verdict(&target),
+            ProposalVerdict::Decided(DecisionKind::Reject)
+        );
+    }
+}
+
+// REV-05: merge observations are order-independent. Left-only and right-only
+// cases are additional Rust properties, not claims about the Lean compatibility theorem.
+proptest! {
+    #[test]
+    fn prop_rev_05_merge_observations(
+        case in 0u8..4,
+        left_bytes in prop::collection::vec(any::<u8>(), 0..8),
+        right_bytes in prop::collection::vec(any::<u8>(), 0..8),
+        left_actor in "[a-z]{1,8}",
+        right_actor in "[a-z]{1,8}",
+    ) {
+        let (left_effect, right_effect) = match case {
+            0 => {
+                prop_assume!(left_bytes != right_bytes);
+                (
+                    Some(Effect::new(left_bytes.clone())),
+                    Some(Effect::new(right_bytes.clone())),
+                )
+            }
+            1 => {
+                let effect = Effect::new(left_bytes.clone());
+                (Some(effect.clone()), Some(effect))
+            }
+            2 => (Some(Effect::new(left_bytes.clone())), None),
+            _ => (None, Some(Effect::new(right_bytes.clone()))),
+        };
+        let expected_sole = match case {
+            0 => None,
+            1 | 2 => Some(Effect::new(left_bytes.clone())),
+            _ => Some(Effect::new(right_bytes.clone())),
+        };
+        let occurrence_value = 77;
+        let anchor = Anchor::for_fragment(2, b"30");
+        let left_version = left_effect.as_ref().map(|effect| {
+            version(
+                100,
+                1,
+                0,
+                occurrence_value,
+                anchor.clone(),
+                effect.as_bytes(),
+            )
+        });
+        let right_version = right_effect.as_ref().map(|effect| {
+            version(
+                101,
+                1,
+                0,
+                occurrence_value,
+                anchor,
+                effect.as_bytes(),
+            )
+        });
+        let mut left = History::new();
+        if let Some(version) = left_version {
+            left.insert(accept_event(
+                1000,
+                &left_actor,
+                version,
+                BTreeSet::new(),
+            ))
+            .unwrap();
+        }
+        let mut right = History::new();
+        if let Some(version) = right_version {
+            right.insert(accept_event(
+                1001,
+                &right_actor,
+                version,
+                BTreeSet::new(),
+            ))
+            .unwrap();
+        }
+        let base = CommonBase::new(Revision::ZERO, History::new());
+        let forward = merge_from_common_base(&base, &left, &right)
+            .unwrap()
+            .history;
+        let reverse = merge_from_common_base(&base, &right, &left)
+            .unwrap()
+            .history;
+        let occurrence = oid(occurrence_value);
+        prop_assert_eq!(&forward, &reverse);
+        prop_assert_eq!(forward.conflict(occurrence), reverse.conflict(occurrence));
+        prop_assert_eq!(
+            forward.sole_applicable_effect(occurrence),
+            reverse.sole_applicable_effect(occurrence)
+        );
+        prop_assert_eq!(
+            forward.sole_applicable_effect(occurrence),
+            expected_sole
+        );
+        if case == 0 {
+            prop_assert!(forward.conflict(occurrence).is_some());
+            prop_assert!(forward.sole_applicable_effect(occurrence).is_none());
+        } else {
+            prop_assert!(forward.conflict(occurrence).is_none());
+        }
     }
 }
 
@@ -495,6 +827,343 @@ proptest! {
     }
 }
 
+// INT-01: refused operations preserve the exact state and revision.
+proptest! {
+    #[test]
+    fn prop_int_01_bad_next_record(
+        bad_kind in 0u8..3,
+        summary in prop::collection::vec(any::<u8>(), 0..8),
+    ) {
+        let anchor = Anchor::for_fragment(2, b"30");
+        let target = DiscussionRecord::clean(
+            did(1),
+            oid(1),
+            anchor.clone(),
+            b"target".to_vec(),
+            false,
+        );
+        let other = DiscussionRecord::clean(
+            did(2),
+            oid(2),
+            anchor.clone(),
+            b"other".to_vec(),
+            false,
+        );
+        let state = State::new(
+            Revision::new(7),
+            Document::parsed(Body::new(b"30".to_vec()), vec![target, other], true),
+        );
+        let before = state.clone();
+        let mut next = DiscussionRecord::clean(did(1), oid(1), anchor, summary, false);
+        match bad_kind {
+            0 => next.well_formed = false,
+            1 => next.marker_ok = false,
+            _ => next = next.with_root(fragment_sha1(b"bad next")),
+        }
+        assert_unchanged_refusal(
+            &state,
+            &before,
+            state.edit_record(state.revision, next),
+            DomainError::Refused(RefusalReason::InvalidNextRecord {
+                discussion: did(1),
+            }),
+        );
+    }
+
+    #[test]
+    fn prop_int_01_corrupt_or_root_mismatch_target(
+        corruption in 0u8..3,
+        revision in 1u64..1_000,
+        replacement in "[a-z]{0,8}",
+    ) {
+        let anchor = Anchor::for_fragment(2, b"30");
+        let mut target = DiscussionRecord::clean(
+            did(1),
+            oid(1),
+            anchor.clone(),
+            b"target".to_vec(),
+            false,
+        );
+        match corruption {
+            0 => target.well_formed = false,
+            1 => target.marker_ok = false,
+            _ => target = target.with_root(fragment_sha1(b"bad root")),
+        }
+        let other = DiscussionRecord::clean(
+            did(2),
+            oid(2),
+            anchor.clone(),
+            b"other".to_vec(),
+            false,
+        );
+        let state = State::new(
+            Revision::new(revision),
+            Document::parsed(Body::new(b"30".to_vec()), vec![target, other], true),
+        );
+        let before = state.clone();
+        let next = DiscussionRecord::clean(
+            did(1),
+            oid(1),
+            anchor.clone(),
+            b"next".to_vec(),
+            false,
+        );
+        let accepted = version(1, 1, 0, 1, anchor, replacement.as_bytes());
+        let history = History::from_events([accept_event(
+            1,
+            "alice",
+            accepted,
+            BTreeSet::new(),
+        )])
+        .unwrap();
+        let expected = DomainError::Refused(RefusalReason::CorruptTarget {
+            discussion: did(1),
+        });
+        assert_unchanged_refusal(
+            &state,
+            &before,
+            state.edit_record(state.revision, next),
+            expected.clone(),
+        );
+        assert_unchanged_refusal(
+            &state,
+            &before,
+            state.apply_accepted_effect(state.revision, &history, did(1)),
+            expected,
+        );
+    }
+
+    #[test]
+    fn prop_int_01_unsynced_apply(
+        prefix in "[a-z]{0,4}",
+        fragment in "[a-z]{1,6}",
+        suffix in "[a-z]{0,4}",
+        replacement in "[a-z]{0,8}",
+        revision in 1u64..1_000,
+    ) {
+        let mut chars = fragment.chars();
+        let first = chars.next().unwrap();
+        let other = if first == 'z' { 'a' } else { 'z' };
+        let changed = format!("{other}{}", chars.as_str());
+        let original_body = Body::new(format!("{prefix}{fragment}{suffix}").into_bytes());
+        let changed_body = Body::new(format!("{prefix}{changed}{suffix}").into_bytes());
+        let endpoint = prefix.len() + fragment.len();
+        let anchor = Anchor::for_fragment(endpoint, fragment.as_bytes());
+        let record = DiscussionRecord::clean(
+            did(1),
+            oid(1),
+            anchor.clone(),
+            b"target".to_vec(),
+            false,
+        );
+        prop_assert!(record.is_intact());
+        prop_assert!(record.is_synced(&original_body));
+        prop_assert!(!record.is_synced(&changed_body));
+        let state = State::new(
+            Revision::new(revision),
+            Document::parsed(changed_body, vec![record], true),
+        );
+        let before = state.clone();
+        let accepted = version(1, 1, 0, 1, anchor, replacement.as_bytes());
+        let history = History::from_events([accept_event(
+            1,
+            "alice",
+            accepted,
+            BTreeSet::new(),
+        )])
+        .unwrap();
+        assert_unchanged_refusal(
+            &state,
+            &before,
+            state.apply_accepted_effect(state.revision, &history, did(1)),
+            DomainError::Refused(RefusalReason::DesynchronizedTarget {
+                discussion: did(1),
+            }),
+        );
+    }
+
+    #[test]
+    fn prop_int_01_conflicted_apply(
+        left in "[a-z]{1,8}",
+        right in "[a-z]{1,8}",
+    ) {
+        prop_assume!(left != right);
+        let anchor = Anchor::for_fragment(2, b"30");
+        let record = DiscussionRecord::clean(
+            did(1),
+            oid(5),
+            anchor.clone(),
+            b"target".to_vec(),
+            false,
+        );
+        let state = State::new(
+            Revision::new(9),
+            Document::parsed(Body::new(b"30".to_vec()), vec![record], true),
+        );
+        let before = state.clone();
+        let left_version = version(1, 1, 0, 5, anchor.clone(), left.as_bytes());
+        let right_version = version(2, 1, 0, 5, anchor, right.as_bytes());
+        let history = History::from_events([
+            accept_event(1, "alice", left_version, BTreeSet::new()),
+            accept_event(2, "bob", right_version, BTreeSet::new()),
+        ])
+        .unwrap();
+        assert_unchanged_refusal(
+            &state,
+            &before,
+            state.apply_accepted_effect(state.revision, &history, did(1)),
+            DomainError::Refused(RefusalReason::Conflict { occurrence: oid(5) }),
+        );
+    }
+
+    #[test]
+    fn prop_int_01_idempotent_reapply(
+        revision in 1u64..1_000,
+        fragment in "[a-z]{1,8}",
+        replacement in "[a-z]{0,8}",
+    ) {
+        let anchor = Anchor::for_fragment(fragment.len(), fragment.as_bytes());
+        let record = DiscussionRecord::clean(
+            did(1),
+            oid(1),
+            anchor.clone(),
+            b"target".to_vec(),
+            false,
+        );
+        let state = State::new(
+            Revision::new(revision),
+            Document::parsed(Body::new(fragment.as_bytes().to_vec()), vec![record], true),
+        );
+        let accepted = version(1, 1, 0, 1, anchor, replacement.as_bytes());
+        let history = History::from_events([accept_event(
+            1,
+            "alice",
+            accepted,
+            BTreeSet::new(),
+        )])
+        .unwrap();
+        let applied = state
+            .apply_accepted_effect(state.revision, &history, did(1))
+            .unwrap();
+        let reapplied = applied
+            .apply_accepted_effect(applied.revision, &history, did(1))
+            .unwrap();
+        prop_assert_eq!(&reapplied, &applied);
+        prop_assert_eq!(reapplied.revision, applied.revision);
+        if replacement == fragment {
+            prop_assert_eq!(applied, state);
+        } else {
+            prop_assert_eq!(applied.revision, Revision::new(revision + 1));
+            prop_assert_eq!(
+                applied.doc.body().unwrap().as_bytes(),
+                replacement.as_bytes()
+            );
+            prop_assert!(applied.doc.valid());
+        }
+    }
+}
+
+// INT-02: every operation rejects non-current stamps and honors current validity.
+proptest! {
+    #[test]
+    fn prop_int_02_operation_stamps_and_commit_equivalence(
+        r in 1u64..1_000_000,
+        operation in 0u8..3,
+        stamp_kind in 0u8..3,
+        valid in any::<bool>(),
+        fragment in "[a-z]{1,8}",
+        replacement in "[a-z]{0,8}",
+        summary in "[a-z]{0,8}",
+    ) {
+        let anchor = Anchor::for_fragment(fragment.len(), fragment.as_bytes());
+        let record = DiscussionRecord::clean(
+            did(1),
+            oid(1),
+            anchor.clone(),
+            b"summary".to_vec(),
+            false,
+        );
+        let state = State::new(
+            Revision::new(r),
+            Document::parsed(
+                Body::new(fragment.as_bytes().to_vec()),
+                vec![record],
+                valid,
+            ),
+        );
+        let before = state.clone();
+        let stamp = match stamp_kind {
+            0 => Revision::new(r - 1),
+            1 => Revision::new(r),
+            _ => Revision::new(r + 1),
+        };
+        let next = DiscussionRecord::clean(
+            did(1),
+            oid(1),
+            anchor.clone(),
+            summary.into_bytes(),
+            false,
+        );
+        let accepted = version(1, 1, 0, 1, anchor, replacement.as_bytes());
+        let history = History::from_events([accept_event(
+            1,
+            "alice",
+            accepted,
+            BTreeSet::new(),
+        )])
+        .unwrap();
+        let result = match operation {
+            0 => state.edit_record(stamp, next.clone()),
+            1 => state.apply_accepted_effect(stamp, &history, did(1)),
+            _ => state.commit(stamp),
+        };
+        if stamp != state.revision {
+            assert_unchanged_refusal(
+                &state,
+                &before,
+                result,
+                DomainError::Refused(RefusalReason::StaleRevision {
+                    expected: stamp,
+                    actual: state.revision,
+                }),
+            );
+        } else if !valid {
+            assert_unchanged_refusal(
+                &state,
+                &before,
+                result,
+                DomainError::Refused(RefusalReason::StructureInvalid),
+            );
+        } else {
+            let succeeded = result.unwrap();
+            match operation {
+                0 => {
+                    prop_assert_eq!(succeeded.revision, Revision::new(r + 1));
+                    prop_assert_eq!(&succeeded.doc.records().unwrap()[0], &next);
+                    prop_assert!(succeeded.doc.valid());
+                }
+                1 => {
+                    if replacement == fragment {
+                        // Applying an already-present effect is intentionally idempotent.
+                        prop_assert_eq!(succeeded, state);
+                    } else {
+                        prop_assert_eq!(succeeded.revision, Revision::new(r + 1));
+                        prop_assert_eq!(
+                            succeeded.doc.body().unwrap().as_bytes(),
+                            replacement.as_bytes()
+                        );
+                        prop_assert!(succeeded.doc.valid());
+                    }
+                }
+                _ => {
+                    prop_assert_eq!(succeeded.revision, Revision::new(r + 1));
+                    prop_assert_eq!(succeeded.doc, state.doc);
+                }
+            }
+        }
+    }
+}
+
 // CI-03, CI-04, CI-05, CI-06: order, severity, strict monotonicity, empty.
 proptest! {
     #[test]
@@ -530,6 +1199,157 @@ proptest! {
         if inputs.iter().any(|input| matches!(input, CheckInput::Unreadable)) {
             prop_assert_eq!(ci_status(&inputs, false), CheckStatus::Unreadable);
             prop_assert_eq!(ci_status(&inputs, true), CheckStatus::Unreadable);
+        }
+    }
+}
+
+// CI-01: the pure status functions are repeatable and do not mutate their inputs.
+proptest! {
+    #[test]
+    fn prop_ci_01_repeatability_and_input_immutability(
+        kinds in prop::collection::vec(0u8..5, 0..12),
+        strict in any::<bool>(),
+    ) {
+        let inputs: Vec<CheckInput> = kinds.iter().map(|kind| clean_input(*kind)).collect();
+        let before = inputs.clone();
+        let first = ci_status(&inputs, strict);
+        let second = ci_status(&inputs, strict);
+        prop_assert_eq!(first, second);
+        prop_assert_eq!(&inputs, &before);
+        let first_items: Vec<CheckStatus> = inputs
+            .iter()
+            .map(|input| item_status(input, strict))
+            .collect();
+        let second_items: Vec<CheckStatus> = inputs
+            .iter()
+            .map(|input| item_status(input, strict))
+            .collect();
+        prop_assert_eq!(first_items, second_items);
+        prop_assert_eq!(&inputs, &before);
+    }
+
+    #[test]
+    fn prop_ci_02_single_input_replacement(
+        kinds in prop::collection::vec(0u8..5, 1..12),
+        replacement_kind in 0u8..5,
+        index in any::<usize>(),
+        strict in any::<bool>(),
+    ) {
+        let inputs: Vec<CheckInput> = kinds.iter().map(|kind| clean_input(*kind)).collect();
+        let replacement = clean_input(replacement_kind);
+        let changed_index = index % inputs.len();
+        let mut changed = inputs.clone();
+        changed[changed_index] = replacement.clone();
+        let changed_statuses: Vec<CheckStatus> = changed
+            .iter()
+            .map(|input| item_status(input, strict))
+            .collect();
+        for index in 0..inputs.len() {
+            if index == changed_index {
+                prop_assert_eq!(
+                    changed_statuses[index],
+                    item_status(&replacement, strict)
+                );
+            } else {
+                prop_assert_eq!(
+                    item_status(&changed[index], strict),
+                    item_status(&inputs[index], strict)
+                );
+            }
+        }
+        let expected = aggregate_status(changed_statuses.iter().copied());
+        let expected_rank = changed_statuses
+            .iter()
+            .map(|status| status.rank())
+            .max()
+            .unwrap();
+        prop_assert_eq!(expected.rank(), expected_rank);
+        prop_assert_eq!(ci_status(&changed, strict), expected);
+    }
+
+    #[test]
+    fn prop_ci_07_empty_body(strict in any::<bool>()) {
+        let document = Document::parsed(Body::new(Vec::<u8>::new()), Vec::new(), true);
+        prop_assert!(document.valid());
+        prop_assert_eq!(file_status(&document, false), CheckStatus::Ok);
+        prop_assert_eq!(file_status(&document, true), CheckStatus::Ok);
+        prop_assert_eq!(
+            ci_status(&[CheckInput::Readable(document)], strict),
+            CheckStatus::Ok
+        );
+    }
+
+    #[test]
+    fn prop_ci_07_unresolved_pairwise(
+        empty_body in any::<bool>(),
+        unresolved_a in any::<bool>(),
+        unresolved_b in any::<bool>(),
+        summary_a in "[a-z]{0,8}",
+        summary_b in "[a-z]{0,8}",
+    ) {
+        let (body, anchor) = if empty_body {
+            (Body::new(Vec::<u8>::new()), Anchor::for_fragment(0, b""))
+        } else {
+            (
+                Body::new(b"30".to_vec()),
+                Anchor::for_fragment(2, b"30"),
+            )
+        };
+        let baseline = Document::parsed(
+            body.clone(),
+            vec![
+                DiscussionRecord::clean(
+                    did(1),
+                    oid(1),
+                    anchor.clone(),
+                    summary_a.as_bytes().to_vec(),
+                    false,
+                ),
+                DiscussionRecord::clean(
+                    did(2),
+                    oid(2),
+                    anchor.clone(),
+                    summary_b.as_bytes().to_vec(),
+                    false,
+                ),
+            ],
+            true,
+        );
+        let toggled = Document::parsed(
+            body,
+            vec![
+                DiscussionRecord::clean(
+                    did(1),
+                    oid(1),
+                    anchor.clone(),
+                    summary_a.as_bytes().to_vec(),
+                    unresolved_a,
+                ),
+                DiscussionRecord::clean(
+                    did(2),
+                    oid(2),
+                    anchor,
+                    summary_b.as_bytes().to_vec(),
+                    unresolved_b,
+                ),
+            ],
+            true,
+        );
+        prop_assert!(baseline.valid());
+        prop_assert!(toggled.valid());
+        prop_assert!(!baseline.has_stale());
+        prop_assert!(!toggled.has_stale());
+        prop_assert_eq!(toggled.valid(), baseline.valid());
+        let baseline_inputs = [CheckInput::Readable(baseline.clone())];
+        let toggled_inputs = [CheckInput::Readable(toggled.clone())];
+        for strict in [false, true] {
+            prop_assert_eq!(file_status(&toggled, strict), file_status(&baseline, strict));
+            prop_assert_eq!(file_status(&toggled, strict), CheckStatus::Ok);
+            prop_assert_eq!(
+                ci_status(&toggled_inputs, strict),
+                ci_status(&baseline_inputs, strict)
+            );
+            prop_assert_eq!(ci_status(&toggled_inputs, strict), CheckStatus::Ok);
         }
     }
 }

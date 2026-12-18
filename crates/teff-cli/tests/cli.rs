@@ -260,3 +260,81 @@ fn checking_never_changes_input_bytes_or_directory_contents() {
     let after = snapshot(directory.path());
     assert_eq!(before, after);
 }
+
+#[test]
+fn b08_process_preserves_argument_order_alias_display_and_exit_codes() {
+    let directory = tempdir().unwrap();
+    let valid = directory.path().join("valid.md");
+    let alias = directory.path().join("sub/../valid.md");
+    let invalid = directory.path().join("invalid.md");
+    let missing = directory.path().join("missing.md");
+    fs::create_dir_all(directory.path().join("sub")).unwrap();
+    fs::write(&valid, b"plain markdown\n").unwrap();
+    fs::copy(fixture("orphan-marker.md"), &invalid).unwrap();
+    let missing_error = fs::read(&missing).unwrap_err().to_string();
+
+    let valid_block = |path: &Path| format!("{}: ok\n", path.display());
+    let invalid_block = || {
+        let path = invalid.display();
+        format!(
+            "{path}: invalid\n{path}: bytes 15..59: error [OrphanMarker]: Teff marker has no matching document-end footnote definition (discussion 0190a5e0-0000-7000-8000-000000000021)\n"
+        )
+    };
+    let missing_block = || {
+        format!(
+            "{}: unreadable\n{}: error [ReadError]: {}\n",
+            missing.display(),
+            missing.display(),
+            missing_error
+        )
+    };
+
+    // The CLI preserves each argument's display path. The alias retains
+    // `sub/../valid.md` instead of being canonicalized.
+    let expected_forward = format!(
+        "{}{}{}{}{}",
+        valid_block(&valid),
+        valid_block(&alias),
+        invalid_block(),
+        invalid_block(),
+        missing_block()
+    );
+    let expected_reverse = format!(
+        "{}{}{}{}{}",
+        missing_block(),
+        invalid_block(),
+        invalid_block(),
+        valid_block(&alias),
+        valid_block(&valid)
+    );
+    let forward = vec![
+        valid.clone(),
+        alias.clone(),
+        invalid.clone(),
+        invalid.clone(),
+        missing.clone(),
+    ];
+    let reverse = vec![
+        missing.clone(),
+        invalid.clone(),
+        invalid.clone(),
+        alias.clone(),
+        valid.clone(),
+    ];
+
+    for strict in [false, true] {
+        for (paths, expected) in [(&forward, &expected_forward), (&reverse, &expected_reverse)] {
+            let mut command = teff();
+            command.arg("check");
+            if strict {
+                command.arg("--strict");
+            }
+            let assertion = command.args(paths).assert().code(2).stderr("");
+            let stdout = stdout_of(&assertion);
+            assert_eq!(stdout.as_str(), expected.as_str(), "strict={strict}");
+            assert!(stdout.contains(&format!("{}: ok\n", alias.display())));
+            assert!(stdout.contains("bytes 15..59"));
+            assert_eq!(stderr_of(&assertion).as_str(), "");
+        }
+    }
+}
