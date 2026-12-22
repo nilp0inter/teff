@@ -124,6 +124,28 @@ export interface RecoveryView {
   receipt: RecoveryReceipt;
 }
 
+export interface DiscussionSummaryView {
+  id: string;
+  occurrence: string;
+  health: string;
+  synced: boolean;
+  root_valid: boolean;
+  thread_status: string;
+  unresolved: boolean;
+}
+
+export interface FileCheckView {
+  path: string;
+  readable: boolean;
+  status: string;
+  code: number;
+  content_token: ContentToken | null;
+  valid: boolean;
+  has_stale: boolean;
+  diagnostics: DiagnosticView[];
+  discussions: DiscussionSummaryView[];
+}
+
 export interface DocumentView {
   path: string;
   content_token: ContentToken;

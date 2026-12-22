@@ -4,31 +4,46 @@
 //! lock, verifies the optimistic content token, validates core/format rules,
 //! and performs a durable atomic replacement.
 
+pub mod bytes;
+
 mod check;
 mod document;
 mod error;
+#[cfg(feature = "native")]
 mod git;
+#[cfg(feature = "native")]
 mod lock;
 mod recovery;
 mod semantic_merge;
 mod types;
 
+#[cfg(feature = "native")]
 use std::io::Write;
+#[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "native")]
 use atomic_write_file::AtomicWriteFile;
 
+#[cfg(feature = "native")]
+use crate::bytes::prepare_operation;
+#[cfg(feature = "native")]
 use crate::document::LoadedDocument;
+#[cfg(feature = "native")]
 use crate::lock::{DocumentLock, read_bytes_locked};
 
+pub use bytes::ByteDocument;
 pub use error::ServiceError;
+#[cfg(feature = "native")]
 pub use lock::DocumentLock as AdvisoryDocumentLock;
 pub use types::*;
 
 /// Application service facade for document editing, checks, and Git operations.
+#[cfg(feature = "native")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TeffService;
 
+#[cfg(feature = "native")]
 impl TeffService {
     pub fn open_session(path: impl AsRef<Path>) -> Result<DocumentSession, ServiceError> {
         let path = path.as_ref().to_path_buf();
@@ -196,12 +211,14 @@ impl TeffService {
 }
 
 /// Open document session holding an advisory exclusive lock.
+#[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct DocumentSession {
     path: PathBuf,
     lock: DocumentLock,
 }
 
+#[cfg(feature = "native")]
 impl DocumentSession {
     pub fn path(&self) -> &Path {
         &self.path
@@ -218,7 +235,7 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &AddCommentRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| loaded.prepare_add_comment(request))
+        self.mutate(expected, DocumentOperation::AddComment(request))
     }
 
     pub fn reply(
@@ -226,7 +243,7 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &ReplyRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| loaded.prepare_reply(request))
+        self.mutate(expected, DocumentOperation::Reply(request))
     }
 
     pub fn reopen(
@@ -234,7 +251,7 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &ReopenRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| loaded.prepare_reopen(request))
+        self.mutate(expected, DocumentOperation::Reopen(request))
     }
 
     pub fn resolve(
@@ -242,7 +259,7 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &ResolveRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| loaded.prepare_resolve(request))
+        self.mutate(expected, DocumentOperation::Resolve(request))
     }
 
     pub fn suggest(
@@ -250,7 +267,7 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &SuggestRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| loaded.prepare_suggest(request))
+        self.mutate(expected, DocumentOperation::Suggest(request))
     }
 
     pub fn add_suggestion(
@@ -258,7 +275,7 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &AddSuggestionRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| loaded.prepare_add_suggestion(request))
+        self.mutate(expected, DocumentOperation::AddSuggestion(request))
     }
 
     pub fn reattach(
@@ -266,7 +283,7 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &ReattachRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| loaded.prepare_reattach(request))
+        self.mutate(expected, DocumentOperation::Reattach(request))
     }
 
     pub fn decide(
@@ -274,7 +291,7 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &DecideRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| loaded.prepare_decide(request))
+        self.mutate(expected, DocumentOperation::Decide(request))
     }
 
     pub fn apply_accepted(
@@ -282,7 +299,7 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &ApplyAcceptedRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| loaded.prepare_apply_accepted(request))
+        self.mutate(expected, DocumentOperation::ApplyAccepted(request))
     }
 
     pub fn direct_edit(
@@ -290,7 +307,7 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &DirectEditRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| loaded.prepare_direct_edit(request))
+        self.mutate(expected, DocumentOperation::DirectEdit(request))
     }
 
     pub fn desktop_direct_edit(
@@ -298,15 +315,24 @@ impl DocumentSession {
         expected: &ContentToken,
         request: &DirectEditRequest,
     ) -> Result<DocumentView, ServiceError> {
-        self.mutate(expected, |loaded| {
-            loaded.prepare_desktop_direct_edit(request)
-        })
+        self.mutate(expected, DocumentOperation::DesktopDirectEdit(request))
     }
 
     pub fn review(
         &self,
         expected: &ContentToken,
         request: &ReviewRequest,
+    ) -> Result<DocumentView, ServiceError> {
+        self.mutate(expected, DocumentOperation::Review(request))
+    }
+
+    /// Single preparation dispatch shared with the byte facade: verify the
+    /// token under the held lock, project the operation, then atomically
+    /// replace the file unless the request is a preview.
+    fn mutate(
+        &self,
+        expected: &ContentToken,
+        operation: DocumentOperation<'_>,
     ) -> Result<DocumentView, ServiceError> {
         let raw = read_bytes_locked(&self.path, &self.lock)?;
         let actual = ContentToken::from_bytes(&raw);
@@ -317,34 +343,16 @@ impl DocumentSession {
             });
         }
         let loaded = LoadedDocument::load(raw)?;
-        let new_raw = loaded.prepare_review(request)?;
-        if !request.preview {
-            atomic_write(&self.path, &new_raw)?;
+        let prepared = prepare_operation(&loaded, operation)?;
+        if !prepared.preview {
+            atomic_write(&self.path, &prepared.new_raw)?;
         }
-        let next = LoadedDocument::load(new_raw)?;
-        Ok(next.view(&self.path))
-    }
-
-    fn mutate<F>(&self, expected: &ContentToken, prepare: F) -> Result<DocumentView, ServiceError>
-    where
-        F: FnOnce(&LoadedDocument) -> Result<Vec<u8>, ServiceError>,
-    {
-        let raw = read_bytes_locked(&self.path, &self.lock)?;
-        let actual = ContentToken::from_bytes(&raw);
-        if &actual != expected {
-            return Err(ServiceError::StaleContentToken {
-                expected: expected.0.clone(),
-                actual: actual.0,
-            });
-        }
-        let loaded = LoadedDocument::load(raw)?;
-        let new_raw = prepare(&loaded)?;
-        atomic_write(&self.path, &new_raw)?;
-        let next = LoadedDocument::load(new_raw)?;
+        let next = LoadedDocument::load(prepared.new_raw)?;
         Ok(next.view(&self.path))
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
     let mut file = AtomicWriteFile::open(path).map_err(|source| ServiceError::AtomicWrite {
         path: path.to_path_buf(),
@@ -363,6 +371,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ServiceError
     Ok(())
 }
 
+#[cfg(feature = "native")]
 fn sync_parent_directory(path: &Path) -> Result<(), ServiceError> {
     #[cfg(unix)]
     {

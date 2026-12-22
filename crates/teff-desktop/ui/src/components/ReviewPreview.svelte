@@ -1,6 +1,7 @@
 <script lang="ts">
   import { EditorState } from "prosemirror-state";
   import { EditorView } from "prosemirror-view";
+  import { applyHostedPresentationToElement } from "../editor/hostedPresentation";
   import { parseRenderedMarkdown } from "../editor/rendered";
   import type { TeffStore } from "../state/appStore.svelte";
   import { focusDialog } from "../ui/actions";
@@ -16,7 +17,13 @@
       editable: () => false,
       attributes: { class: "teff-editor teff-editor-rendered", "aria-label": "Document preview" },
     });
-    return () => view.destroy();
+    const policy = store.createPresentationPolicy?.() ?? null;
+    const cleanup = policy ? applyHostedPresentationToElement(view.dom, policy) : null;
+    return () => {
+      cleanup?.();
+      policy?.dispose();
+      view.destroy();
+    };
   });
 </script>
 

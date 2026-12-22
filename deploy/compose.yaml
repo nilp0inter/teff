@@ -1,0 +1,36 @@
+services:
+  teff:
+    image: ${TEFF_IMAGE:?Set TEFF_IMAGE to a digest-pinned ghcr.io image reference}
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    mem_limit: 256m
+    memswap_limit: 256m
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      TEFF_PUBLIC_URL: ${TEFF_PUBLIC_URL:?Set TEFF_PUBLIC_URL to your HTTPS origin}
+      TEFF_LISTEN_ADDR: "0.0.0.0:8080"
+      TEFF_ASSETS_DIR: "/usr/share/teff/ui"
+      TEFF_GITHUB_CLIENT_ID: ${TEFF_GITHUB_CLIENT_ID:?Set TEFF_GITHUB_CLIENT_ID}
+      TEFF_GITHUB_APP_SLUG: ${TEFF_GITHUB_APP_SLUG:?Set TEFF_GITHUB_APP_SLUG}
+      TEFF_GITHUB_CLIENT_SECRET_FILE: /run/secrets/github_client_secret
+      TEFF_COOKIE_KEY_FILE: /run/secrets/cookie_key
+      TEFF_MAX_UPSTREAM_REQUESTS: ${TEFF_MAX_UPSTREAM_REQUESTS:-8}
+    volumes:
+      - type: bind
+        source: ${TEFF_GITHUB_CLIENT_SECRET_HOST_FILE:-./secrets/github_client_secret}
+        target: /run/secrets/github_client_secret
+        read_only: true
+      - type: bind
+        source: ${TEFF_COOKIE_KEY_HOST_FILE:-./secrets/cookie_key}
+        target: /run/secrets/cookie_key
+        read_only: true

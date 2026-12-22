@@ -46,6 +46,24 @@
     if (store.pendingSemanticConflict !== null) {
       return { label: "Conflicts", tone: "danger" as const };
     }
+    if (store.isHosted) {
+      if (store.hostedOffline) {
+        return { label: "Offline", tone: "warn" as const };
+      }
+      if (store.hostedReconciliation !== null) {
+        return { label: "Conflicts", tone: "danger" as const };
+      }
+      if (!store.hostedWorkspace) {
+        return { label: "Pick repo", tone: "muted" as const };
+      }
+      const changed = store.hostedChangedPaths.length;
+      if (store.hostedWorkspace.workspace.busy_publication_id) {
+        return { label: "Pending publish", tone: "warn" as const };
+      }
+      return changed > 0
+        ? { label: `${changed} saved in browser`, tone: "accent" as const }
+        : { label: "Published to GitHub", tone: "ok" as const };
+    }
     if (store.repoPath.length === 0) {
       return { label: "Local", tone: "muted" as const };
     }
@@ -219,6 +237,39 @@
       {/if}
     {/if}
 
+  {#if store.isHosted}
+    <button
+      type="button"
+      class="sync-btn tone-muted"
+      title="GitHub account and browser storage"
+      onclick={() => (store.hostedAccountModalOpen = true)}
+    >
+      <span>{store.hostedUser ? `@${store.hostedUser.login}` : "Sign in"}</span>
+    </button>
+    <button
+      type="button"
+      class="sync-btn tone-{syncBadge.tone}"
+      class:is-open={store.publishModalOpen}
+      title="Publish browser drafts to GitHub"
+      onclick={() => {
+        if (!store.hostedWorkspace) {
+          store.hostedRepoModalOpen = true;
+          return;
+        }
+        void store.refreshHostedStatus();
+        store.publishModalOpen = true;
+      }}
+    >
+      {#if syncBadge.tone === "danger" || syncBadge.tone === "warn"}
+        <CloudAlert size={15} />
+      {:else if store.hostedWorkspace}
+        <GitBranch size={14} />
+      {:else}
+        <Cloud size={15} />
+      {/if}
+      <span>{syncBadge.label}</span>
+    </button>
+  {:else}
     <button
       type="button"
       class="sync-btn tone-{syncBadge.tone}"
@@ -242,6 +293,7 @@
       {/if}
       <span>{syncBadge.label}</span>
     </button>
+  {/if}
 
     <button
       type="button"

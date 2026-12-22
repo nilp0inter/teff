@@ -1,14 +1,21 @@
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use teff_core::EventId;
 use teff_format::{Document as FormatDocument, EventElement, RecoveryError};
-use teff_git::Git;
 
-use crate::document::LoadedDocument;
 use crate::error::ServiceError;
+#[cfg(feature = "native")]
+use crate::types::{ContentToken, RecoveryReceipt};
+use crate::types::{RecoveryMode, RecoveryRequest};
+
+#[cfg(feature = "native")]
+use crate::document::LoadedDocument;
+#[cfg(feature = "native")]
 use crate::lock::{DocumentLock, read_bytes_locked};
-use crate::types::{ContentToken, RecoveryMode, RecoveryReceipt, RecoveryRequest, RecoveryView};
+#[cfg(feature = "native")]
+use crate::types::RecoveryView;
+#[cfg(feature = "native")]
+use std::path::Path;
+#[cfg(feature = "native")]
+use teff_git::Git;
 
 fn map_format_recovery_error(error: RecoveryError, discussion_id: &str) -> ServiceError {
     match error {
@@ -33,11 +40,22 @@ fn map_format_recovery_error(error: RecoveryError, discussion_id: &str) -> Servi
     }
 }
 
+fn unix_seconds_now() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        uuid::Timestamp::now(uuid::NoContext).to_unix().0
+    }
+}
+
 fn utc_timestamp_now() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
+    let seconds = unix_seconds_now();
     let days = (seconds / 86_400) as i64;
     let day_seconds = seconds % 86_400;
     let (year, month, day) = civil_from_days(days);
@@ -68,6 +86,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
+#[cfg(feature = "native")]
 fn restore_from_commit(path: &Path, commit: &str) -> Result<Vec<u8>, ServiceError> {
     if commit.trim().is_empty() {
         return Err(ServiceError::InvalidRestoreTarget(
@@ -114,38 +133,76 @@ fn restore_from_commit(path: &Path, commit: &str) -> Result<Vec<u8>, ServiceErro
     Ok(bytes)
 }
 
-pub(crate) fn recover_document(
-    path: &Path,
-    expected: &ContentToken,
-    request: &RecoveryRequest,
-) -> Result<RecoveryView, ServiceError> {
+/// Shared recovery rules: nonempty actor/reason, plus `restore_bytes` required
+/// exactly for `RestoreFromCommit` and refused for other modes.
+pub(crate) fn validate_recovery_request(request: &RecoveryRequest) -> Result<(), ServiceError> {
     if request.actor.trim().is_empty() || request.reason.trim().is_empty() {
         return Err(ServiceError::InvalidRecoveryRequest(
             "document recovery requires non-empty actor and reason".to_owned(),
         ));
     }
-    let lock = DocumentLock::try_acquire(path)?;
-    let raw = read_bytes_locked(path, &lock)?;
-    let actual_token = ContentToken::from_bytes(&raw);
-    if &actual_token != expected {
-        return Err(ServiceError::StaleContentToken {
-            expected: expected.0.clone(),
-            actual: actual_token.0,
-        });
+    if let RecoveryMode::RestoreFromCommit { commit } = &request.mode
+        && commit.trim().is_empty()
+    {
+        return Err(ServiceError::InvalidRestoreTarget(
+            "commit must not be empty".to_owned(),
+        ));
     }
-    let (new_raw, target) = match &request.mode {
+    Ok(())
+}
+
+/// Produces recovered bytes and the receipt target from raw input without any
+/// storage access. `restore_bytes` supplies the pinned commit content for
+/// `RestoreFromCommit` and must be `None` for every other mode.
+pub(crate) fn prepare_recovery_bytes(
+    raw: &[u8],
+    request: &RecoveryRequest,
+    restore_bytes: Option<Vec<u8>>,
+) -> Result<(Vec<u8>, String), ServiceError> {
+    match &request.mode {
         RecoveryMode::RestoreFromCommit { commit } => {
-            (restore_from_commit(path, commit)?, commit.clone())
+            let bytes = restore_bytes.ok_or_else(|| {
+                ServiceError::InvalidRestoreTarget(
+                    "restore from commit requires the pinned commit bytes".to_owned(),
+                )
+            })?;
+            let parsed = FormatDocument::parse(&bytes);
+            if !parsed.is_valid() {
+                let details = if parsed.diagnostics().is_empty() {
+                    "root mismatch or quarantine present".to_owned()
+                } else {
+                    parsed
+                        .diagnostics()
+                        .iter()
+                        .map(|diagnostic| format!("{:?}: {}", diagnostic.kind, diagnostic.message))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                return Err(ServiceError::InvalidRestoreTarget(format!(
+                    "restored document is invalid ({details})"
+                )));
+            }
+            Ok((bytes, commit.clone()))
         }
         RecoveryMode::RemoveDiscussion { discussion_id } => {
-            let document = FormatDocument::parse(&raw);
+            if restore_bytes.is_some() {
+                return Err(ServiceError::InvalidRecoveryRequest(
+                    "restore bytes apply only to restore_from_commit".to_owned(),
+                ));
+            }
+            let document = FormatDocument::parse(raw);
             let bytes = document
                 .recover_remove(discussion_id)
                 .map_err(|error| map_format_recovery_error(error, discussion_id))?;
-            (bytes, discussion_id.clone())
+            Ok((bytes, discussion_id.clone()))
         }
         RecoveryMode::AcceptCurrentBytes { discussion_id } => {
-            let document = FormatDocument::parse(&raw);
+            if restore_bytes.is_some() {
+                return Err(ServiceError::InvalidRecoveryRequest(
+                    "restore bytes apply only to restore_from_commit".to_owned(),
+                ));
+            }
+            let document = FormatDocument::parse(raw);
             let audit_event = EventElement::new(
                 "teff-event",
                 vec![
@@ -164,9 +221,32 @@ pub(crate) fn recover_document(
             let bytes = document
                 .recover_accept_current(discussion_id, audit_event)
                 .map_err(|error| map_format_recovery_error(error, discussion_id))?;
-            (bytes, discussion_id.clone())
+            Ok((bytes, discussion_id.clone()))
         }
+    }
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn recover_document(
+    path: &Path,
+    expected: &ContentToken,
+    request: &RecoveryRequest,
+) -> Result<RecoveryView, ServiceError> {
+    validate_recovery_request(request)?;
+    let lock = DocumentLock::try_acquire(path)?;
+    let raw = read_bytes_locked(path, &lock)?;
+    let actual_token = ContentToken::from_bytes(&raw);
+    if &actual_token != expected {
+        return Err(ServiceError::StaleContentToken {
+            expected: expected.0.clone(),
+            actual: actual_token.0,
+        });
+    }
+    let restore_bytes = match &request.mode {
+        RecoveryMode::RestoreFromCommit { commit } => Some(restore_from_commit(path, commit)?),
+        _ => None,
     };
+    let (new_raw, target) = prepare_recovery_bytes(&raw, request, restore_bytes)?;
     crate::atomic_write(path, &new_raw)?;
     let loaded = LoadedDocument::load(new_raw)?;
     let document = loaded.view(path);

@@ -188,9 +188,127 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  image-arch:
+    name: Build and smoke image (${{ matrix.platform }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compute lowercase image name
+        id: img
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push architecture digest
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: true
+          outputs: type=image,name=${{ steps.img.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+          cache-from: type=gha,scope=teff-release-${{ matrix.arch }}
+          cache-to: type=gha,scope=teff-release-${{ matrix.arch }},mode=max
+
+      - name: Smoke-test pushed digest
+        run: |
+          digest="${{ steps.build.outputs.digest }}"
+          ref="${{ steps.img.outputs.name }}@${digest}"
+          docker pull "$ref"
+          TEFF_TEST_IMAGE="$ref" cargo test --locked -p teff-server --test image_smoke -- --ignored --nocapture
+          mkdir -p digests
+          printf '%s\n' "$digest" > "digests/${{ matrix.arch }}.digest"
+
+      - name: Upload architecture digest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: container-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}.digest
+          if-no-files-found: error
+          retention-days: 5
+
+  image:
+    name: Promote multi-platform image index
+    needs: image-arch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download architecture digests
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: container-digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create or verify multi-platform index
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          amd64="$(cat digests/amd64.digest)"
+          arm64="$(cat digests/arm64.digest)"
+          tag_ver="${GITHUB_REF_NAME}"
+          tag_sha="sha-${GITHUB_SHA}"
+          docker buildx imagetools create \
+            -t "${repo}:${tag_ver}" \
+            -t "${repo}:${tag_sha}" \
+            "${repo}@${amd64}" \
+            "${repo}@${arm64}"
+          index_digest="$(docker buildx imagetools inspect "${repo}:${tag_ver}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          printf '%s@%s\n' "$repo" "$index_digest" > container-digest.txt
+          cat container-digest.txt
+
+      - name: Upload container digest metadata
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: container-metadata
+          path: container-digest.txt
+          if-no-files-found: error
+          retention-days: 5
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, image]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -198,8 +316,15 @@ jobs:
       - name: Download installers
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
+          pattern: teff-*
           path: dist
           merge-multiple: true
+
+      - name: Download container digest metadata
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: container-metadata
+          path: container-meta
 
       - name: Generate checksums and publish release
         shell: bash
@@ -221,6 +346,7 @@ jobs:
               exit 1
             fi
           done
+          cp container-meta/container-digest.txt dist/container-digest.txt
           (cd dist && sha256sum -- * > ../SHA256SUMS)
           mv SHA256SUMS dist/SHA256SUMS
           cat dist/SHA256SUMS

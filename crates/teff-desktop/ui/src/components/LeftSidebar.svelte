@@ -187,11 +187,14 @@
       <button
         type="button"
         class="workspace-title"
-        title={store.workspace?.root ?? "Open project folder"}
-        onclick={() => void store.pickAndOpenWorkspace()}
+        title={store.workspace?.root ?? (store.isHosted ? "Open GitHub repository" : "Open project folder")}
+        onclick={() => {
+          if (store.isHosted) store.hostedRepoModalOpen = true;
+          else void store.pickAndOpenWorkspace();
+        }}
       >
         <FolderOpen size={14} />
-        <span>{store.workspace?.name ?? "Open folder..."}</span>
+        <span>{store.workspace?.name ?? (store.isHosted ? "Open repository..." : "Open folder...")}</span>
       </button>
 
       <div class="files-actions">
@@ -209,20 +212,22 @@
         >
           <FilePlus size={14} />
         </button>
-        <button
-          type="button"
-          class="icon-btn mini"
-          title="New folder"
-          aria-label="New folder"
-          disabled={store.workspace === null}
-          onclick={(event) => {
-            createTrigger = event.currentTarget;
-            creatingKind = "folder";
-            createName = "";
-          }}
-        >
-          <FolderPlus size={14} />
-        </button>
+        {#if !store.isHosted}
+          <button
+            type="button"
+            class="icon-btn mini"
+            title="New folder"
+            aria-label="New folder"
+            disabled={store.workspace === null}
+            onclick={(event) => {
+              createTrigger = event.currentTarget;
+              creatingKind = "folder";
+              createName = "";
+            }}
+          >
+            <FolderPlus size={14} />
+          </button>
+        {/if}
         <button
           type="button"
           class="icon-btn mini"
@@ -287,13 +292,18 @@
     <div class="tree-scroll">
       {#if store.workspace === null}
         <div class="empty-rail">
-          <p>Open a project folder to browse and collaborate on Markdown docs.</p>
+          <p>{store.isHosted
+            ? "Open one of your GitHub repositories to edit and review Markdown docs."
+            : "Open a project folder to browse and collaborate on Markdown docs."}</p>
           <button
             type="button"
             class="btn btn-primary btn-sm"
-            onclick={() => void store.pickAndOpenWorkspace()}
+            onclick={() => {
+              if (store.isHosted) store.hostedRepoModalOpen = true;
+              else void store.pickAndOpenWorkspace();
+            }}
           >
-            Open Folder
+            {store.isHosted ? "Open Repository" : "Open Folder"}
           </button>
           <button
             type="button"

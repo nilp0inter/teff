@@ -6,18 +6,34 @@ rust-version.workspace = true
 license = "MIT"
 description = "Shared application boundary for Teff CLI, MCP, and Tauri"
 
+[features]
+default = ["native"]
+native = ["dep:atomic-write-file", "dep:fs4", "dep:teff-git"]
+
 [dependencies]
-atomic-write-file.workspace = true
-fs4.workspace = true
+atomic-write-file = { workspace = true, optional = true }
+fs4 = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 teff-core = { path = "../teff-core" }
 teff-format = { path = "../teff-format" }
-teff-git = { path = "../teff-git" }
+teff-git = { path = "../teff-git", optional = true }
 teff-merge = { path = "../teff-merge" }
 uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+
+[[test]]
+name = "service"
+required-features = ["native"]
+
+[[test]]
+name = "review"
+required-features = ["native"]
+
+[[test]]
+name = "property"
+required-features = ["native"]

@@ -2,7 +2,7 @@
 // (e.g. `pnpm dev` in a standalone browser). Real desktop execution always
 // uses `createTauriBackend()`.
 
-import type { TeffBackend } from "./backend";
+import type { DemoBackend } from "./backend";
 import type {
   DiscussionView,
   DocumentView,
@@ -469,7 +469,7 @@ function mapPointRight(original: number, edits: FollowEdit[]): number {
   return Math.max(0, original + deltaBefore);
 }
 
-export function createDemoBackend(): TeffBackend {
+export function createDemoBackend(): DemoBackend {
   const nextId = createUuidv7Generator();
 
   const root = "/workspace/acme-docs";
@@ -1276,6 +1276,7 @@ export function createDemoBackend(): TeffBackend {
   };
 
   return {
+    mode: "demo",
     openDocument: async (path) => getDoc(path),
     reloadDocument: async (path) => getDoc(path),
     addComment: async (path, expected, request) => {

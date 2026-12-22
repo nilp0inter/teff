@@ -50,6 +50,9 @@ history and commit signatures; Teff embeds no signatures.
   aggregation, and order independence.
 - [Development](development.md): devshell, build and test commands, formatting,
   linting, frontend tooling, and fuzzing.
+- [Self-hosting](self-hosting.md): the stateless digest-pinned Docker image,
+  GitHub App setup, secret-file configuration, Compose, Caddy TLS proxy, and
+  operational controls.
 - [Building and releasing](releasing.md): CI checks, Linux and macOS bundle
   builds, release tags, and macOS signing secrets.
 

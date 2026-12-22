@@ -3,12 +3,27 @@
 // live external change watching, and UI modals/drawers.
 
 import {
-  createTauriBackend,
-  isTauriRuntime,
   toBackendError,
+  type DemoBackend,
+  type DesktopBackend,
+  type DocumentBackend,
+  type HostedBackend,
+  type HostedWorkspaceBackend,
   type TeffBackend,
 } from "../api/backend";
-import { createDemoBackend } from "../api/demoBackend";
+import { createHostedPresentationPolicy, type HostedPresentationPolicy } from "../editor/hostedPresentation";
+import type {
+  HostedBranch,
+  HostedRepository,
+  HostedUser,
+  PersistenceStatus,
+  PublicationRecord,
+  ReconciliationChoices,
+  ReconciliationRecord,
+  WorkspaceContext,
+  WorkspaceExportBundle,
+  WorkspaceRecord,
+} from "../api/hostedTypes";
 import type {
   DiscussionView,
   ProposalView,
@@ -207,6 +222,27 @@ export class TeffStore {
   lastSemanticMerge = $state<SemanticMergeView | null>(null);
   pendingSemanticConflict = $state<PendingSemanticConflict | null>(null);
 
+  // Hosted workspace & publication state
+  hostedUser = $state<HostedUser | null>(null);
+  hostedOffline = $state(false);
+  hostedWorkspace = $state.raw<HostedWorkspaceBackend | null>(null);
+  hostedWorkspaces = $state<WorkspaceRecord[]>([]);
+  hostedReconciliation = $state<ReconciliationRecord | null>(null);
+  hostedPublications = $state<PublicationRecord[]>([]);
+  hostedRemoteChanged = $state(false);
+  hostedChangedPaths = $state<string[]>([]);
+  hostedPersistence = $state<PersistenceStatus>({ supported: false, persisted: null, last_error: null });
+  hostedStaleRecovery = $state<{ path: string; savedBody: string; localBody: string } | null>(null);
+  hostedAccountModalOpen = $state(false);
+  hostedRepoModalOpen = $state(false);
+  hostedConflictModalOpen = $state(false);
+  publishModalOpen = $state(false);
+  lastPublish = $state<{ oid: string; url: string } | null>(null);
+  private unlistenHostedSession: (() => void) | null = null;
+  private unlistenHostedStorage: (() => void) | null = null;
+  private remotePollTimer: ReturnType<typeof setInterval> | null = null;
+  private focusHandler: (() => void) | null = null;
+
   // Recovery & Modals / Drawers
   lastRecoveryReceipt = $state<RecoveryReceipt | null>(null);
   quickSwitcherOpen = $state(false);
@@ -235,21 +271,82 @@ export class TeffStore {
   private toastId = 0;
   private unlistenWatcher: (() => void) | null = null;
 
-  constructor(backend?: TeffBackend) {
-    if (backend !== undefined) {
-      this.backend = backend;
-      this.isDemoMode = false;
-    } else if (isTauriRuntime()) {
-      this.backend = createTauriBackend();
-      this.isDemoMode = false;
-    } else {
-      this.backend = createDemoBackend();
-      this.isDemoMode = true;
+  constructor(backend: TeffBackend) {
+    this.backend = backend;
+    this.isDemoMode = backend.mode === "demo";
+    if (backend.mode === "hosted") {
+      this.hostedUser = backend.getSession().user;
+      this.hostedOffline = backend.offline;
+      this.hostedPersistence = backend.persistence;
     }
     this.applyTheme(this.theme);
   }
 
+  get isHosted(): boolean {
+    return this.backend.mode === "hosted";
+  }
+
+  get hostedBackend(): HostedBackend | null {
+    return this.backend.mode === "hosted" ? this.backend : null;
+  }
+
+  get localBackend(): DesktopBackend | DemoBackend | null {
+    return this.backend.mode === "hosted" ? null : this.backend;
+  }
+
+  /** Shared document client captured before each async operation. */
+  get documents(): DocumentBackend | null {
+    if (this.backend.mode === "hosted") return this.hostedWorkspace;
+    return this.backend;
+  }
+
+  get workspaceContext(): WorkspaceContext | null {
+    if (this.backend.mode === "hosted") {
+      const ws = this.hostedWorkspace?.workspace;
+      if (!ws) return null;
+      return {
+        mode: "hosted",
+        scope: {
+          instance_id: ws.instance_id,
+          user_id: ws.user_id,
+          repository_id: ws.repository_id,
+          workspace_id: ws.workspace_id,
+        },
+        repository_full_name: ws.repository_full_name,
+        owner: ws.owner,
+        name: ws.name,
+        ref_id: ws.ref_id,
+        ref_name: ws.ref_name,
+        base_head_oid: ws.base_head_oid,
+        base_tree_oid: ws.base_tree_oid,
+      };
+    }
+    if (!this.workspace) return null;
+    return { mode: this.backend.mode, root_path: this.workspace.root };
+  }
+
+  createPresentationPolicy(): HostedPresentationPolicy | null {
+    const hw = this.hostedWorkspace;
+    if (!hw || !this.documentPath) return null;
+    const ws = hw.workspace;
+    return createHostedPresentationPolicy({
+      repositoryFullName: ws.repository_full_name,
+      refName: ws.ref_name,
+      documentPath: this.documentPath,
+      fetchAssetBlob: (repoPath) => hw.fetchAssetBlob(repoPath),
+      navigateDocument: (repoPath) => {
+        void this.openDocument(repoPath);
+      },
+    });
+  }
+
   get effectiveActor(): string {
+    // Hosted actors are immutable `github:<id>` identities from the verified session.
+    if (this.backend.mode === "hosted") {
+      if (this.hostedUser) return this.hostedUser.actor;
+      const wsUser = this.hostedWorkspace?.workspace.user_id;
+      return wsUser ? `github:${wsUser}` : "github:unknown";
+    }
     const trimmed = this.actor.trim();
     if (trimmed.length > 0) return trimmed;
     if (this.gitIdentity.name && this.gitIdentity.name.trim().length > 0) {
@@ -260,6 +357,7 @@ export class TeffStore {
 
   get currentRelativePath(): string | null {
     if (this.documentPath.length === 0) return null;
+    if (this.backend.mode === "hosted") return this.documentPath;
     const base = this.repoPath || this.workspace?.root || "";
     if (base.length === 0) return null;
     return relativePathWithin(base, this.documentPath);
@@ -403,22 +501,61 @@ export class TeffStore {
   }
 
   async initialize(): Promise<void> {
-    // Wire live filesystem change events from Rust watcher.
+    if (this.backend.mode === "hosted") {
+      const hb = this.backend;
+      this.unlistenHostedSession = hb.onSessionChanged((session) => {
+        this.hostedUser = session.user;
+        if (!session.user) {
+          this.stopHostedPolling();
+        }
+      });
+      this.unlistenHostedStorage = hb.onStorageEvent((event) => {
+        if (event.kind === "local_data_forgotten") {
+          this.generation += 1;
+          this.hostedWorkspace = null;
+          this.hostedWorkspaces = [];
+          this.view = null;
+          this.documentPath = "";
+          this.workspace = null;
+          this.hostedReconciliation = null;
+          this.hostedPublications = [];
+          this.stopHostedPolling();
+          return;
+        }
+        if (event.workspace_id && event.workspace_id === this.hostedWorkspace?.workspace.workspace_id) {
+          void this.refreshHostedStatus();
+        }
+      });
+      this.focusHandler = () => {
+        void this.refreshHostedStatus();
+      };
+      if (typeof window !== "undefined") {
+        window.addEventListener("focus", this.focusHandler);
+      }
+      await this.refreshHostedWorkspaces();
+      if (this.hostedWorkspaces.length > 0) {
+        await this.selectHostedWorkspace(this.hostedWorkspaces[0]!);
+      } else if (this.hostedUser && !this.hostedOffline) {
+        this.hostedRepoModalOpen = true;
+      }
+      return;
+    }
+
+    const local = this.backend;
     try {
-      this.unlistenWatcher = await this.backend.onDocumentChanged((payload) => {
+      this.unlistenWatcher = await local.onDocumentChanged((payload) => {
         void this.handleExternalFileChange(payload.path, payload.content_token);
       });
     } catch {
       // Watcher optional outside Tauri.
     }
 
-    // Load saved or default workspace.
     const savedWorkspace = readStorage("teff.workspace", "");
     const savedDoc = readStorage("teff.lastDocument", "");
     let initialWorkspace = savedWorkspace;
     if (initialWorkspace.length === 0) {
       try {
-        initialWorkspace = (await this.backend.defaultWorkspacePath()) ?? "";
+        initialWorkspace = (await local.defaultWorkspacePath()) ?? "";
       } catch {
         initialWorkspace = "";
       }
@@ -435,22 +572,60 @@ export class TeffStore {
       if (opened) return;
     }
 
-    // Auto-open the first Markdown document in the workspace for zero-friction startup.
     const firstDoc = this.workspace?.entries.find((entry) => !entry.is_dir);
     if (firstDoc !== undefined) {
       await this.openDocument(firstDoc.path, true);
     }
   }
 
+  private stopHostedPolling(): void {
+    if (this.remotePollTimer !== null) {
+      clearInterval(this.remotePollTimer);
+      this.remotePollTimer = null;
+    }
+  }
+
+  private startHostedPolling(): void {
+    this.stopHostedPolling();
+    if (typeof document === "undefined" || this.hostedOffline || !this.hostedUser) return;
+    // Poll remote head at most once per 60 seconds while page is visible.
+    this.remotePollTimer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      const hw = this.hostedWorkspace;
+      if (!hw || !this.hostedUser || this.hostedOffline) return;
+      void hw
+        .checkRemoteHead()
+        .then((res) => {
+          this.hostedRemoteChanged = res.changed;
+        })
+        .catch(() => undefined);
+    }, 60_000);
+  }
+
   destroy(): void {
     this.stopSuggestionTimer();
+    this.stopHostedPolling();
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
     this.unlistenWatcher?.();
     this.unlistenWatcher = null;
-    void this.backend.watchDocument(null, null).catch(() => {});
+    this.unlistenHostedSession?.();
+    this.unlistenHostedSession = null;
+    this.unlistenHostedStorage?.();
+    this.unlistenHostedStorage = null;
+    if (this.focusHandler && typeof window !== "undefined") {
+      window.removeEventListener("focus", this.focusHandler);
+      this.focusHandler = null;
+    }
+    const local = this.localBackend;
+    if (local) {
+      void local.watchDocument(null, null).catch(() => {});
+    }
+    if (this.backend.mode === "hosted") {
+      this.backend.dispose();
+    }
   }
 
   applyTheme(pref: ThemePreference): void {
@@ -475,8 +650,10 @@ export class TeffStore {
   }
 
   async refreshIdentity(path?: string): Promise<void> {
+    const local = this.localBackend;
+    if (!local) return;
     try {
-      const identity = await this.backend.gitUserIdentity(
+      const identity = await local.gitUserIdentity(
         path ?? (this.repoPath || this.workspace?.root || undefined),
       );
       this.gitIdentity = identity;
@@ -513,11 +690,13 @@ export class TeffStore {
   }
 
   async loadWorkspace(rootPath: string, openFirstDoc = true): Promise<boolean> {
+    const local = this.localBackend;
+    if (!local) return false;
     const trimmed = rootPath.trim();
     if (trimmed.length === 0) return false;
     this.workspaceLoading = true;
     try {
-      const listing = await this.backend.listWorkspaceFiles(trimmed);
+      const listing = await local.listWorkspaceFiles(trimmed);
       this.workspace = listing;
       writeStorage("teff.workspace", listing.root);
       if (listing.repo_root) {
@@ -548,6 +727,10 @@ export class TeffStore {
   }
 
   async refreshWorkspace(): Promise<void> {
+    if (this.backend.mode === "hosted") {
+      await this.refreshHostedTree();
+      return;
+    }
     if (this.workspace === null) return;
     try {
       this.workspace = await this.backend.listWorkspaceFiles(this.workspace.root);
@@ -557,25 +740,30 @@ export class TeffStore {
   }
 
   async pickAndOpenWorkspace(): Promise<void> {
-    const picked = await this.backend.pickWorkspaceFolder(
-      this.workspace?.root,
-    );
+    const local = this.localBackend;
+    if (!local) {
+      this.hostedRepoModalOpen = true;
+      return;
+    }
+    const picked = await local.pickWorkspaceFolder(this.workspace?.root);
     if (picked !== null) {
       await this.loadWorkspace(picked, true);
     }
   }
 
   async pickAndOpenDocument(): Promise<void> {
-    const picked = await this.backend.pickMarkdownFile(this.workspace?.root);
+    const local = this.localBackend;
+    if (!local) return;
+    const picked = await local.pickMarkdownFile(this.workspace?.root);
     if (picked !== null) {
       await this.openDocument(picked);
     }
   }
 
   async createNewDocument(relativeName: string, folderPath?: string): Promise<boolean> {
-    const base = folderPath || this.workspace?.root;
-    if (!base) {
-      this.pushToast("error", "Open a project folder first.");
+    const docs = this.documents;
+    if (!docs) {
+      this.pushToast("error", "Open a project or repository first.");
       return false;
     }
     let clean = relativeName.trim().replace(/^\/+/, "");
@@ -583,10 +771,15 @@ export class TeffStore {
     if (!/\.(md|markdown)$/i.test(clean)) {
       clean += ".md";
     }
-    const target = `${normalizePath(base).replace(/\/+$/, "")}/${clean}`;
+    const target =
+      this.backend.mode === "hosted"
+        ? folderPath && folderPath.length > 0
+          ? `${folderPath.replace(/\/+$/, "")}/${clean}`
+          : clean
+        : `${normalizePath(folderPath || this.workspace?.root || "").replace(/\/+$/, "")}/${clean}`;
     try {
       if (!(await this.flushDocument())) return false;
-      const created = await this.backend.createDocument(target);
+      const created = await docs.createDocument(target);
       await this.refreshWorkspace();
       await this.applyLoadedView(created, true);
       this.pushToast("success", `Created ${clean}`);
@@ -598,13 +791,21 @@ export class TeffStore {
   }
 
   async createNewFolder(relativeName: string, parentPath?: string): Promise<boolean> {
+    const local = this.localBackend;
+    if (!local) {
+      this.pushToast(
+        "info",
+        "Git tracks files, not empty folders. Create a document with a folder path instead.",
+      );
+      return false;
+    }
     const base = parentPath || this.workspace?.root;
     if (!base) return false;
     const clean = relativeName.trim().replace(/^\/+|\/+$/g, "");
     if (clean.length === 0) return false;
     const target = `${normalizePath(base).replace(/\/+$/, "")}/${clean}`;
     try {
-      await this.backend.createDirectory(target);
+      await local.createDirectory(target);
       await this.refreshWorkspace();
       this.pushToast("success", `Created folder ${clean}`);
       return true;
@@ -615,13 +816,19 @@ export class TeffStore {
   }
 
   async renameFile(fromPath: string, newName: string): Promise<boolean> {
+    const docs = this.documents;
+    if (!docs) return false;
     let clean = newName.trim();
     if (clean.length === 0) return false;
     if (!/\.(md|markdown)$/i.test(clean)) {
       clean += ".md";
     }
-    const parent = dirname(fromPath);
-    const target = `${parent}/${clean}`;
+    const target =
+      this.backend.mode === "hosted"
+        ? fromPath.includes("/") && !clean.includes("/")
+          ? `${fromPath.slice(0, fromPath.lastIndexOf("/") + 1)}${clean}`
+          : clean
+        : `${dirname(fromPath)}/${clean}`;
     if (normalizePath(target) === normalizePath(fromPath)) {
       return true;
     }
@@ -639,7 +846,7 @@ export class TeffStore {
       if (normalizePath(this.documentPath) === normalizePath(fromPath)) {
         if (!(await this.flushDocument())) return false;
       }
-      const moved = await this.backend.renameDocument(fromPath, target);
+      const moved = await docs.renameDocument(fromPath, target);
       await this.refreshWorkspace();
       if (normalizePath(this.documentPath) === normalizePath(fromPath)) {
         await this.openDocument(moved, true);
@@ -708,9 +915,10 @@ export class TeffStore {
       this.formatState = this.editor.getFormatState();
     }
 
-    void this.backend
-      .watchDocument(next.path, next.content_token)
-      .catch(() => {});
+    const local = this.localBackend;
+    if (local) {
+      void local.watchDocument(next.path, next.content_token).catch(() => {});
+    }
   }
 
   async openDocument(path: string, quiet = false): Promise<boolean> {
@@ -732,10 +940,14 @@ export class TeffStore {
     this.busy = true;
     this.busyLabel = "Opening...";
     try {
-      const loaded = await this.backend.openDocument(trimmed);
+      const docs = this.documents;
+      if (!docs) return false;
+      const loaded = await docs.openDocument(trimmed);
       if (gen !== this.generation) return false;
       await this.applyLoadedView(loaded, true);
-      await this.detectRepoForDocument(loaded.path);
+      if (this.localBackend) {
+        await this.detectRepoForDocument(loaded.path);
+      }
       if (!quiet) {
         this.pushToast("info", `Opened ${this.currentFileName}`, 2200);
       }
@@ -760,15 +972,17 @@ export class TeffStore {
     this.busy = true;
     this.busyLabel = "Reloading...";
     try {
-      const loaded = await this.backend.reloadDocument(this.documentPath);
+      const docs = this.documents;
+      if (!docs) return false;
+      const loaded = await docs.reloadDocument(this.documentPath);
       if (gen !== this.generation) return false;
       await this.applyLoadedView(loaded, true);
       await this.refreshWorkspace();
-      if (this.repoPath.length > 0) {
+      if (this.localBackend && this.repoPath.length > 0) {
         void this.refreshGitStatusInternal(this.repoPath);
       }
       if (!quiet) {
-        this.pushToast("info", "Reloaded latest version from disk", 2400);
+        this.pushToast("info", this.isHosted ? "Reloaded latest browser draft" : "Reloaded latest version from disk", 2400);
       }
       return true;
     } catch (error) {
@@ -803,9 +1017,11 @@ export class TeffStore {
   }
 
   private async detectRepoForDocument(docPath: string): Promise<void> {
+    const local = this.localBackend;
+    if (!local) return;
     const dir = dirname(docPath);
     try {
-      const root = normalizePath(await this.backend.gitRepoRoot(dir));
+      const root = normalizePath(await local.gitRepoRoot(dir));
       if (root !== this.repoPath) {
         this.repoPath = root;
         await Promise.all([
@@ -899,8 +1115,14 @@ export class TeffStore {
       return true;
     }
     this.saveState = "saving";
+    const docs = this.documents;
+    if (!docs) {
+      this.saveState = "error";
+      return false;
+    }
+    const localBodySnapshot = editor.getBody();
     try {
-      const next = await this.backend.directEdit(
+      const next = await docs.directEdit(
         view.path,
         view.content_token,
         { edits },
@@ -917,21 +1139,34 @@ export class TeffStore {
       );
       this.unresolvedDiscussionIds = new Set(unresolved.discussions);
       this.unresolvedProposalIds = new Set(unresolved.proposals);
-      void this.backend
-        .watchDocument(next.path, next.content_token)
-        .catch(() => {});
-      if (this.repoPath.length > 0) {
-        void this.refreshGitStatusInternal(this.repoPath);
+      if (this.localBackend) {
+        void this.localBackend
+          .watchDocument(next.path, next.content_token)
+          .catch(() => {});
+        if (this.repoPath.length > 0) {
+          void this.refreshGitStatusInternal(this.repoPath);
+        }
+      } else if (this.hostedWorkspace) {
+        this.hostedPersistence = await this.hostedWorkspace.getPersistenceStatus();
+        this.hostedChangedPaths = await this.hostedWorkspace.listChangedPaths();
       }
       return true;
     } catch (error) {
       if (gen !== this.generation) return false;
+      // Never discard unsaved user typing or claim "saved" on failure.
       this.saveState = "error";
-      this.showError(error, "Edit rejected");
-      if (editor.getBody() !== this.confirmedBody) {
-        editor.replaceBody(this.confirmedBody);
+      const err = toBackendError(error);
+      if (this.hostedWorkspace && err.code === "stale_content_token") {
+        const latest = await this.hostedWorkspace.openDocument(view.path).catch(() => null);
+        if (latest) {
+          this.hostedStaleRecovery = {
+            path: view.path,
+            savedBody: latest.body,
+            localBody: localBodySnapshot,
+          };
+        }
       }
-      this.saveState = "saved";
+      this.showError(error, "Save failed; unsaved changes kept");
       return false;
     }
   }
@@ -1146,13 +1381,15 @@ export class TeffStore {
   async submitComment(): Promise<boolean> {
     const draft = this.draftComment;
     if (!draft || !draft.text.trim()) return false;
-    const ok = await this.createThread("Adding comment...", draft.body, (current) =>
-      this.backend.addComment(current.path, current.content_token, {
+    const ok = await this.createThread("Adding comment...", draft.body, (current) => {
+      const docs = this.documents;
+      if (!docs) throw new Error("No document backend active.");
+      return docs.addComment(current.path, current.content_token, {
         actor: this.effectiveActor,
         ...draft.range,
         text: draft.text.trim(),
-      }),
-    );
+      });
+    });
     if (ok && this.draftComment === draft) {
       this.draftComment = null;
       this.editor?.collapseSelection();
@@ -1189,19 +1426,21 @@ export class TeffStore {
       const id = target.discussionId;
       let saved: DocumentView;
       const old = id ? view.discussions.find((d) => d.id === id) : undefined;
+      const docs = this.documents;
+      if (!docs) throw new Error("No document backend active.");
       if (id && target.versionId) {
         const base = { discussion_id: id, version_id: target.versionId };
         const step: ReviewStep = replacement === originalText
           ? { ...base, kind: "withdraw" }
           : { ...base, kind: "revise", replacement };
-        saved = await this.backend.review(view.path, view.content_token, { actor, steps: [step], preview: false });
+        saved = await docs.review(view.path, view.content_token, { actor, steps: [step], preview: false });
       } else if (id) {
         if (replacement === originalText) return view;
-        saved = await this.backend.suggest(view.path, view.content_token, {
+        saved = await docs.suggest(view.path, view.content_token, {
           actor, discussion_id: id, replacement, reason: "",
         });
       } else {
-        saved = await this.backend.addSuggestion(view.path, view.content_token, {
+        saved = await docs.addSuggestion(view.path, view.content_token, {
           actor, ...draft.range, replacement, reason: "", comment: null,
         });
       }
@@ -1259,9 +1498,13 @@ export class TeffStore {
     const request = { actor: this.effectiveActor, discussion_id: discussionId, body: body.trim() };
     const next = await this.runDocumentAction(
       reopen ? "Reopening thread..." : "Sending reply...",
-      (current) => reopen
-        ? this.backend.reopen(current.path, current.content_token, request)
-        : this.backend.reply(current.path, current.content_token, request),
+      (current) => {
+        const docs = this.documents;
+        if (!docs) throw new Error("No document backend active.");
+        return reopen
+          ? docs.reopen(current.path, current.content_token, request)
+          : docs.reply(current.path, current.content_token, request);
+      },
     );
     if (!next) return false;
     if (body.trim()) delete this.replyDrafts[discussionId];
@@ -1273,11 +1516,14 @@ export class TeffStore {
   async resolveDiscussion(discussionId: string): Promise<boolean> {
     const next = await this.runDocumentAction(
       "Resolving thread...",
-      (current) =>
-        this.backend.resolve(current.path, current.content_token, {
+      (current) => {
+        const docs = this.documents;
+        if (!docs) throw new Error("No document backend active.");
+        return docs.resolve(current.path, current.content_token, {
           actor: this.effectiveActor,
           discussion_id: discussionId,
-        }),
+        });
+      },
       "Discussion resolved",
     );
     if (next !== null) this.editor?.focus();
@@ -1295,7 +1541,9 @@ export class TeffStore {
     if (this.interactionMode === "viewing" || !steps.length) return false;
     const next = await this.runDocumentAction("Saving...", (view) => {
       if (token && token !== view.content_token) throw new Error("The document changed. Preview the changes again.");
-      return this.backend.review(view.path, view.content_token, {
+      const docs = this.documents;
+      if (!docs) throw new Error("No document backend active.");
+      return docs.review(view.path, view.content_token, {
         actor: this.effectiveActor, steps, preview: false,
       });
     });
@@ -1342,7 +1590,9 @@ export class TeffStore {
       return false;
     }
     try {
-      const result = await this.backend.review(view.path, view.content_token, {
+      const docs = this.documents;
+      if (!docs) return false;
+      const result = await docs.review(view.path, view.content_token, {
         actor: this.effectiveActor, steps, preview: true,
       });
       if (this.view !== view) return false;
@@ -1372,14 +1622,17 @@ export class TeffStore {
   ): Promise<boolean> {
     const next = await this.runDocumentAction(
       "Reattaching discussion...",
-      (current) =>
-        this.backend.reattach(current.path, current.content_token, {
+      (current) => {
+        const docs = this.documents;
+        if (!docs) throw new Error("No document backend active.");
+        return docs.reattach(current.path, current.content_token, {
           actor: this.effectiveActor,
           discussion_id: discussionId,
           start: range.start,
           end: range.end,
           reason: reason.trim(),
-        }),
+        });
+      },
       "Comment moved to the selected text",
     );
     if (next !== null) {
@@ -1408,12 +1661,28 @@ export class TeffStore {
 
   // Recovery
   async loadRecentCommitsForCurrentDoc(): Promise<void> {
-    if (this.repoPath.length === 0) {
+    if (this.hostedWorkspace) {
+      try {
+        const hist = await this.hostedWorkspace.history(this.documentPath || undefined, 25);
+        this.recentCommits = hist.nodes.map((node) => ({
+          sha: node.oid,
+          short_sha: node.oid.slice(0, 7),
+          author: node.author.user?.login ?? node.author.name,
+          relative_date: node.committedDate,
+          subject: node.messageHeadline,
+        }));
+      } catch {
+        this.recentCommits = [];
+      }
+      return;
+    }
+    const local = this.localBackend;
+    if (!local || this.repoPath.length === 0) {
       this.recentCommits = [];
       return;
     }
     try {
-      this.recentCommits = await this.backend.gitRecentCommits(
+      this.recentCommits = await local.gitRecentCommits(
         this.repoPath,
         this.currentRelativePath ?? undefined,
         25,
@@ -1435,7 +1704,9 @@ export class TeffStore {
     this.busy = true;
     this.busyLabel = "Recovering document...";
     try {
-      const result = await this.backend.recoverDocument(
+      const docs = this.documents;
+      if (!docs) return false;
+      const result = await docs.recoverDocument(
         this.view.path,
         this.view.content_token,
         request,
@@ -1443,7 +1714,7 @@ export class TeffStore {
       this.lastRecoveryReceipt = result.receipt;
       await this.applyLoadedView(result.document, true);
       void this.refreshWorkspace();
-      if (this.repoPath.length > 0) {
+      if (this.localBackend && this.repoPath.length > 0) {
         void this.refreshGitStatusInternal(this.repoPath);
       }
       this.pushToast("success", "Document recovery complete", 3200);
@@ -1459,8 +1730,10 @@ export class TeffStore {
 
   // Git & Sync
   private async refreshRemotes(repo: string): Promise<void> {
+    const local = this.localBackend;
+    if (!local) return;
     try {
-      const remotes = await this.backend.gitRemotes(repo);
+      const remotes = await local.gitRemotes(repo);
       this.remotes = remotes;
       if (remotes.length > 0 && !remotes.includes(this.selectedRemote)) {
         this.selectedRemote = remotes[0]!;
@@ -1472,8 +1745,10 @@ export class TeffStore {
   }
 
   async refreshGitStatusInternal(repo: string): Promise<void> {
+    const local = this.localBackend;
+    if (!local) return;
     try {
-      this.gitStatus = await this.backend.gitStatus(repo);
+      this.gitStatus = await local.gitStatus(repo);
       this.gitStatusError = null;
     } catch (error) {
       const err = toBackendError(error);
@@ -1508,7 +1783,9 @@ export class TeffStore {
       ) {
         token = this.view.content_token;
       } else {
-        token = (await this.backend.openDocument(abs)).content_token;
+        const local = this.localBackend;
+        if (!local) return null;
+        token = (await local.openDocument(abs)).content_token;
       }
       documents.push({ path: rel, content_token: token });
     }
@@ -1539,13 +1816,18 @@ export class TeffStore {
 
     this.busy = true;
     this.busyLabel = "Creating signed snapshot...";
+    const local = this.localBackend;
+    if (!local) {
+      this.busy = false;
+      return false;
+    }
     try {
-      const root = normalizePath(await this.backend.gitRepoRoot(repo));
-      const status = await this.backend.gitStatus(repo);
+      const root = normalizePath(await local.gitRepoRoot(repo));
+      const status = await local.gitStatus(repo);
       this.gitStatus = status;
       const documents = await this.buildDocumentTokens(root, relativePaths);
       if (documents === null) return false;
-      const committed = await this.backend.gitCommitSigned(repo, {
+      const committed = await local.gitCommitSigned(repo, {
         expected_head: status.commit,
         message: message.trim(),
         documents,
@@ -1599,9 +1881,14 @@ export class TeffStore {
 
     this.busy = true;
     this.busyLabel = "Syncing with remote...";
+    const local = this.localBackend;
+    if (!local) {
+      this.busy = false;
+      return false;
+    }
     try {
-      const root = normalizePath(await this.backend.gitRepoRoot(repo));
-      const status = await this.backend.gitStatus(repo);
+      const root = normalizePath(await local.gitRepoRoot(repo));
+      const status = await local.gitStatus(repo);
       this.gitStatus = status;
       if (status.commit === null) {
         this.pushToast("error", "Create an initial snapshot before syncing.");
@@ -1614,7 +1901,7 @@ export class TeffStore {
         remote,
         documents,
       };
-      const result = await this.backend.semanticMerge(repo, request);
+      const result = await local.semanticMerge(repo, request);
       this.lastSemanticMerge = result;
       if (result.status === "conflicts" && result.conflict_report !== null) {
         this.pendingSemanticConflict = { repoPath: repo, request, view: result };
@@ -1631,7 +1918,7 @@ export class TeffStore {
       this.pendingSemanticConflict = null;
       await this.refreshGitStatusInternal(repo);
       if (this.documentPath.length > 0) {
-        const reloaded = await this.backend.reloadDocument(this.documentPath);
+        const reloaded = await local.reloadDocument(this.documentPath);
         await this.applyLoadedView(reloaded, true);
       }
       await this.refreshWorkspace();
@@ -1655,7 +1942,8 @@ export class TeffStore {
   async resolveSemanticConflicts(
     plans: Record<string, SemanticConflictPlan>,
   ): Promise<boolean> {
-    if (this.busy || this.pendingSemanticConflict === null) return false;
+    const local = this.localBackend;
+    if (!local || this.busy || this.pendingSemanticConflict === null) return false;
     const pending = this.pendingSemanticConflict;
     const flushed = await this.flushDocument();
     if (!flushed) return false;
@@ -1670,7 +1958,7 @@ export class TeffStore {
         documents: pending.request.documents,
         plans,
       };
-      const result = await this.backend.resolveSemanticConflicts(
+      const result = await local.resolveSemanticConflicts(
         pending.repoPath,
         request,
       );
@@ -1679,7 +1967,7 @@ export class TeffStore {
       this.conflictModalOpen = false;
       await this.refreshGitStatusInternal(pending.repoPath);
       if (this.documentPath.length > 0) {
-        const reloaded = await this.backend.reloadDocument(this.documentPath);
+        const reloaded = await local.reloadDocument(this.documentPath);
         await this.applyLoadedView(reloaded, true);
       }
       await this.refreshWorkspace();
@@ -1698,8 +1986,390 @@ export class TeffStore {
     }
   }
 
+  // ---------- Hosted workspace, reconciliation, publication, and account flows ----------
+
+  async refreshHostedWorkspaces(): Promise<void> {
+    const hb = this.hostedBackend;
+    if (!hb) return;
+    if (this.hostedUser) {
+      this.hostedWorkspaces = await hb.listWorkspaces(this.hostedUser.id);
+      return;
+    }
+    const accounts = await hb.listKnownAccounts();
+    const lists = await Promise.all(accounts.map((a) => hb.listWorkspaces(a.user.id)));
+    this.hostedWorkspaces = lists.flat().sort((a, b) => b.updated_at - a.updated_at);
+  }
+
+  async createAndSelectHostedWorkspace(repository: HostedRepository, branch: HostedBranch): Promise<boolean> {
+    const hb = this.hostedBackend;
+    const user = this.hostedUser;
+    if (!hb || !user) return false;
+    const ws = await hb.createWorkspace({ userId: user.id, repository, branch });
+    await this.refreshHostedWorkspaces();
+    return this.selectHostedWorkspace(ws);
+  }
+
+  async selectHostedWorkspace(ws: WorkspaceRecord): Promise<boolean> {
+    const hb = this.hostedBackend;
+    if (!hb) return false;
+    if (this.hostedWorkspace && !(await this.flushDocument())) {
+      return false;
+    }
+    this.generation += 1;
+    const bound = hb.bindWorkspace(ws);
+    this.hostedWorkspace = bound;
+    this.repoPath = ws.repository_full_name;
+    this.view = null;
+    this.documentPath = "";
+    this.hostedRemoteChanged = false;
+    await this.refreshHostedTree();
+    await this.refreshHostedStatus();
+    this.startHostedPolling();
+    const first = this.workspace?.entries.find((e) => !e.is_dir);
+    if (first) {
+      await this.openDocument(first.path, true);
+    }
+    return true;
+  }
+
+  async refreshHostedTree(): Promise<void> {
+    const hw = this.hostedWorkspace;
+    if (!hw) return;
+    const localPaths = await hw.listLocalDocs();
+    const seen = new Map<string, {
+      path: string;
+      relative_path: string;
+      name: string;
+      is_dir: boolean;
+      open_discussions: number;
+      pending_suggestions: number;
+      has_desync: boolean;
+      valid: boolean;
+      ambiguous: boolean;
+      inspected: boolean;
+      modified_ms: number | null;
+    }>();
+    for (const p of localPaths) {
+      const parts = p.split("/");
+      seen.set(p, {
+        path: p,
+        relative_path: p,
+        name: parts[parts.length - 1] ?? p,
+        is_dir: false,
+        open_discussions: 0,
+        pending_suggestions: 0,
+        has_desync: false,
+        valid: true,
+        ambiguous: false,
+        inspected: false,
+        modified_ms: null,
+      });
+    }
+    if (!this.hostedOffline && this.hostedUser) {
+      try {
+        const entries = await hw.listTree("");
+        for (const entry of entries) {
+          if (entry.kind === "dir") {
+            seen.set(entry.path, {
+              path: entry.path,
+              relative_path: entry.path,
+              name: entry.name,
+              is_dir: true,
+              open_discussions: 0,
+              pending_suggestions: 0,
+              has_desync: false,
+              valid: true,
+              ambiguous: false,
+              inspected: false,
+              modified_ms: null,
+            });
+          } else if (entry.kind === "file" && /\.(md|markdown)$/i.test(entry.name) && !seen.has(entry.path)) {
+            seen.set(entry.path, {
+              path: entry.path,
+              relative_path: entry.path,
+              name: entry.name,
+              is_dir: false,
+              open_discussions: 0,
+              pending_suggestions: 0,
+              has_desync: false,
+              valid: true,
+              ambiguous: false,
+              inspected: false,
+              modified_ms: null,
+            });
+          }
+        }
+      } catch (error) {
+        this.showError(error, "Could not list repository files");
+      }
+    }
+    this.workspace = {
+      root: hw.workspace.repository_full_name,
+      name: hw.workspace.name,
+      repo_root: hw.workspace.repository_full_name,
+      entries: [...seen.values()].sort((a, b) => a.path.localeCompare(b.path)),
+    };
+  }
+
+  async refreshHostedStatus(): Promise<void> {
+    const hw = this.hostedWorkspace;
+    if (!hw) return;
+    await hw.refreshWorkspaceRecord();
+    this.hostedReconciliation = await hw.getReconciliation();
+    this.hostedPublications = await hw.listPublications();
+    this.hostedChangedPaths = await hw.listChangedPaths();
+    this.hostedPersistence = await hw.getPersistenceStatus();
+  }
+
+  async reconcileHosted(): Promise<boolean> {
+    const hw = this.hostedWorkspace;
+    if (!hw || this.busy) return false;
+    if (!(await this.flushDocument())) return false;
+    this.busy = true;
+    this.busyLabel = "Checking upstream changes...";
+    try {
+      const outcome = await hw.reconcile();
+      await this.refreshHostedStatus();
+      if (outcome.status === "clean") {
+        this.hostedRemoteChanged = false;
+        this.hostedConflictModalOpen = false;
+        if (this.documentPath) await this.reloadDocument(true);
+        this.pushToast("success", "Up to date with GitHub", 2600);
+        return true;
+      }
+      this.hostedReconciliation = outcome.reconciliation;
+      this.hostedConflictModalOpen = true;
+      this.pushToast("warn", "Conflicts need your choice before continuing", 4500);
+      return false;
+    } catch (error) {
+      this.showError(error, "Reconciliation failed");
+      return false;
+    } finally {
+      this.busy = false;
+      this.busyLabel = "";
+    }
+  }
+
+  async applyHostedReconciliation(choices: ReconciliationChoices): Promise<boolean> {
+    const hw = this.hostedWorkspace;
+    const rec = this.hostedReconciliation;
+    if (!hw || !rec || this.busy) return false;
+    this.busy = true;
+    this.busyLabel = "Applying reconciliation...";
+    try {
+      await hw.applyReconciliation(rec, choices);
+      this.hostedReconciliation = null;
+      this.hostedConflictModalOpen = false;
+      this.hostedRemoteChanged = false;
+      await this.refreshHostedStatus();
+      if (this.documentPath) await this.reloadDocument(true);
+      this.pushToast("success", "Conflicts resolved locally", 3000);
+      return true;
+    } catch (error) {
+      this.showError(error, "Could not apply reconciliation choices");
+      return false;
+    } finally {
+      this.busy = false;
+      this.busyLabel = "";
+    }
+  }
+
+  async publishHostedWorkspace(options: {
+    strategy: "pr" | "direct";
+    headline: string;
+    body: string;
+    pr_title?: string;
+    pr_body?: string;
+  }): Promise<boolean> {
+    const hw = this.hostedWorkspace;
+    if (!hw || this.busy) return false;
+    if (!(await this.flushDocument())) return false;
+    this.busy = true;
+    this.busyLabel = "Publishing to GitHub...";
+    try {
+      const result = await hw.publish(options);
+      await this.refreshHostedStatus();
+      await this.refreshHostedWorkspaces();
+      if (result.publication.commit_oid) {
+        this.lastPublish = {
+          oid: result.publication.commit_oid,
+          url: result.publication.commit_url ?? "",
+        };
+      }
+      if (result.publication.pull_request) {
+        this.pushToast(
+          "success",
+          `Published PR #${result.publication.pull_request.number}`,
+          4000,
+        );
+      } else {
+        this.pushToast("success", `Published to ${result.publication.target_ref_name}`, 3200);
+      }
+      return true;
+    } catch (error) {
+      await this.refreshHostedStatus();
+      this.showError(error, "Publication stopped; draft preserved");
+      return false;
+    } finally {
+      this.busy = false;
+      this.busyLabel = "";
+    }
+  }
+
+  async recoverHostedPublicationItem(pub: PublicationRecord): Promise<boolean> {
+    const hw = this.hostedWorkspace;
+    const user = this.hostedUser;
+    if (!hw || !user || this.busy) return false;
+    this.busy = true;
+    this.busyLabel = "Checking GitHub for publication outcome...";
+    try {
+      const res = await hw.recoverPublication(pub, user.node_id);
+      await this.refreshHostedStatus();
+      if (res.status === "complete") {
+        this.pushToast("success", "Recovered completed publication from GitHub", 3500);
+        return true;
+      }
+      this.pushToast("warn", "Publication outcome is still uncertain; snapshot retained", 4500);
+      return false;
+    } catch (error) {
+      this.showError(error, "Could not verify publication on GitHub");
+      return false;
+    } finally {
+      this.busy = false;
+      this.busyLabel = "";
+    }
+  }
+
+  async resolveStaleRecoveryUseSaved(): Promise<void> {
+    const stale = this.hostedStaleRecovery;
+    if (!stale) return;
+    this.hostedStaleRecovery = null;
+    await this.reloadDocument(true);
+  }
+
+  async resolveStaleRecoveryApplyMine(): Promise<boolean> {
+    const hw = this.hostedWorkspace;
+    const stale = this.hostedStaleRecovery;
+    if (!hw || !stale) return false;
+    try {
+      const next = await hw.commitRecoveryBody(stale.path, stale.localBody);
+      this.hostedStaleRecovery = null;
+      await this.applyLoadedView(next, true);
+      this.saveState = "saved";
+      this.pushToast("success", "Applied your body to the latest saved browser draft", 3000);
+      return true;
+    } catch (error) {
+      this.showError(error, "Still out of sync; both bodies preserved");
+      return false;
+    }
+  }
+
+  async exportHostedWorkspace(): Promise<void> {
+    const hw = this.hostedWorkspace;
+    if (!hw) return;
+    const bundle = await hw.exportBundle();
+    const json = JSON.stringify(bundle, null, 2);
+    const name = `teff-${hw.workspace.owner}-${hw.workspace.name}-${hw.workspace.workspace_id.slice(0, 8)}.json`;
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async importHostedWorkspace(bundle: WorkspaceExportBundle): Promise<boolean> {
+    const hb = this.hostedBackend;
+    const userId = this.hostedUser?.id ?? bundle.workspace.user_id;
+    if (!hb) return false;
+    try {
+      const imported = await hb.importWorkspaceBundle(bundle, userId);
+      await this.refreshHostedWorkspaces();
+      await this.selectHostedWorkspace(imported);
+      this.pushToast(
+        "success",
+        imported.imported_from_other_owner
+          ? "Imported as local copy (owner verification required before publishing)"
+          : "Imported workspace draft",
+        4000,
+      );
+      return true;
+    } catch (error) {
+      this.showError(error, "Import failed");
+      return false;
+    }
+  }
+
+  async downloadRawCurrentDocument(): Promise<void> {
+    const hw = this.hostedWorkspace;
+    if (!hw || !this.documentPath) return;
+    await hw.downloadRawMarkdown(this.documentPath);
+  }
+
+  async logoutHosted(): Promise<boolean> {
+    const hb = this.hostedBackend;
+    if (!hb) return false;
+    if (!(await this.flushDocument())) {
+      this.pushToast("error", "Save or export your pending edits before signing out.");
+      return false;
+    }
+    try {
+      await hb.logout();
+      this.stopHostedPolling();
+      this.hostedUser = null;
+      this.hostedWorkspace = null;
+      this.view = null;
+      this.documentPath = "";
+      this.workspace = null;
+      this.pushToast("info", "Signed out of this browser. Local drafts remain saved; GitHub authorization is unchanged.", 4500);
+      return true;
+    } catch (error) {
+      this.showError(error, "Sign-out failed; browser cookies may still be active");
+      return false;
+    }
+  }
+
+  async disconnectHosted(): Promise<boolean> {
+    const hb = this.hostedBackend;
+    if (!hb) return false;
+    try {
+      await hb.disconnect(true);
+      this.stopHostedPolling();
+      this.hostedUser = null;
+      this.hostedWorkspace = null;
+      this.view = null;
+      this.documentPath = "";
+      this.workspace = null;
+      this.pushToast("success", "Disconnected GitHub authorization across all devices. Local drafts remain saved.", 4500);
+      return true;
+    } catch (error) {
+      this.showError(error, "Could not confirm GitHub disconnection; retry or revoke on GitHub");
+      return false;
+    }
+  }
+
+  async forgetHostedLocalData(): Promise<boolean> {
+    const hb = this.hostedBackend;
+    const userId = this.hostedUser?.id ?? this.hostedWorkspace?.workspace.user_id;
+    if (!hb || !userId) return false;
+    await hb.forgetLocalData(userId);
+    this.stopHostedPolling();
+    this.hostedWorkspace = null;
+    this.hostedWorkspaces = [];
+    this.view = null;
+    this.documentPath = "";
+    this.workspace = null;
+    this.hostedReconciliation = null;
+    this.hostedPublications = [];
+    this.hostedChangedPaths = [];
+    this.pushToast("info", "Local browser drafts deleted. GitHub repositories and sessions are unchanged.", 4000);
+    return true;
+  }
+
   async pushToRemote(): Promise<boolean> {
-    if (this.busy) return false;
+    const local = this.localBackend;
+    if (!local || this.busy) return false;
     const repo = this.repoPath.trim();
     if (repo.length === 0) return false;
     const remote = this.selectedRemote.trim() || "origin";
@@ -1709,13 +2379,13 @@ export class TeffStore {
     this.busy = true;
     this.busyLabel = "Pushing changes...";
     try {
-      const status = await this.backend.gitStatus(repo);
+      const status = await local.gitStatus(repo);
       this.gitStatus = status;
       if (status.commit === null) {
         this.pushToast("error", "Create an initial commit before pushing.");
         return false;
       }
-      const result = await this.backend.gitPushMain(repo, {
+      const result = await local.gitPushMain(repo, {
         expected_head: status.commit,
         remote,
       });

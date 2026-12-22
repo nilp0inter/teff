@@ -1,2 +1,5 @@
 dist/
+dist-hosted/
+public-hosted/engine/
+public-hosted/engine-manifest.json
 node_modules/

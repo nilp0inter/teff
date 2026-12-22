@@ -5,18 +5,22 @@
   import { isTauriRuntime } from "./api/backend";
   import ConflictModal from "./components/ConflictModal.svelte";
   import DocumentCanvas from "./components/DocumentCanvas.svelte";
+  import HostedAccount from "./components/HostedAccount.svelte";
+  import HostedConflictModal from "./components/HostedConflictModal.svelte";
   import InspectorDrawer from "./components/InspectorDrawer.svelte";
   import LeftSidebar from "./components/LeftSidebar.svelte";
   import MarginPanel from "./components/MarginPanel.svelte";
+  import PublishPopover from "./components/PublishPopover.svelte";
   import QuickSwitcher from "./components/QuickSwitcher.svelte";
   import RecoveryModal from "./components/RecoveryModal.svelte";
+  import RepositoryPicker from "./components/RepositoryPicker.svelte";
   import ReviewPreview from "./components/ReviewPreview.svelte";
   import SettingsModal from "./components/SettingsModal.svelte";
   import SyncPopover from "./components/SyncPopover.svelte";
   import TopBar from "./components/TopBar.svelte";
-  import { TeffStore } from "./state/appStore.svelte";
+  import type { TeffStore } from "./state/appStore.svelte";
 
-  const store = new TeffStore();
+  let { store }: { store: TeffStore } = $props();
 
   let anchorTops = $state<Record<string, number>>({});
 
@@ -248,6 +252,36 @@
 
   {#if store.settingsModalOpen}
     <SettingsModal {store} />
+  {/if}
+
+  {#if store.isHosted && store.hostedOffline}
+    <div class="demo-banner">
+      <strong>Offline</strong>
+      <span>Showing drafts saved in this browser. Sign-in and GitHub publication require connectivity.</span>
+    </div>
+  {/if}
+  {#if store.isHosted && store.hostedStaleRecovery}
+    <div class="demo-banner" role="alert">
+      <strong>Draft conflict in this browser</strong>
+      <span>Another tab updated <code>{store.hostedStaleRecovery.path}</code>. Both bodies are preserved.</span>
+      <button type="button" class="btn btn-sm" onclick={() => void store.resolveStaleRecoveryUseSaved()}>Use saved browser version</button>
+      <button type="button" class="btn btn-sm btn-primary" onclick={() => void store.resolveStaleRecoveryApplyMine()}>Apply my body</button>
+    </div>
+  {/if}
+  {#if store.hostedRepoModalOpen}
+    <RepositoryPicker {store} />
+  {/if}
+
+  {#if store.publishModalOpen}
+    <PublishPopover {store} />
+  {/if}
+
+  {#if store.hostedAccountModalOpen}
+    <HostedAccount {store} />
+  {/if}
+
+  {#if store.hostedConflictModalOpen}
+    <HostedConflictModal {store} />
   {/if}
 
   {#if store.toasts.length > 0}

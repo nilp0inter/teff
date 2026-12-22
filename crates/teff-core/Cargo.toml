@@ -10,5 +10,8 @@ description = "Pure Teff review domain: histories, anchors, integrity, quarantin
 teff-merkle = { path = "../teff-merkle" }
 uuid.workspace = true
 
+[target.'cfg(all(target_arch = "wasm32", target_vendor = "unknown", target_os = "unknown"))'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+
 [dev-dependencies]
 proptest.workspace = true

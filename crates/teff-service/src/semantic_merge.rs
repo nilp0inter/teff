@@ -1,7 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "native")]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+#[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
 
 use teff_format::{Document as FormatDocument, EventElement};
+#[cfg(feature = "native")]
 use teff_git::{ConflictEntry, Git, GitError, PreparedMerge};
 use teff_merge::{
     AnchorIdentity, BodyChoice, ConflictPlan, ConflictReport, DiscussionChoice,
@@ -10,22 +14,29 @@ use teff_merge::{
 
 use crate::document::render_summary_for_merge;
 use crate::error::ServiceError;
+#[cfg(feature = "native")]
 use crate::git::{head_from_status, relative_document_path, stale_head};
+#[cfg(feature = "native")]
 use crate::lock::DocumentLock;
 use crate::types::{
     AttributeView, BodyConflictView, DiscussionConflictKindView, DiscussionConflictView,
-    DocumentConflictReportView, DocumentToken, MergeBodyChoice, MergeDiscussionChoice,
-    ResolveSemanticConflictsRequest, SemanticAnchorIdentityView, SemanticConflictPlan,
-    SemanticConflictReportView, SemanticDocumentMergeView, SemanticMergeRequest, SemanticMergeView,
+    DocumentConflictReportView, MergeBodyChoice, MergeDiscussionChoice, SemanticAnchorIdentityView,
+    SemanticConflictPlan, SemanticDocumentMergeView,
+};
+#[cfg(feature = "native")]
+use crate::types::{
+    DocumentToken, ResolveSemanticConflictsRequest, SemanticConflictReportView,
+    SemanticMergeRequest, SemanticMergeView,
 };
 
+#[cfg(feature = "native")]
 struct MergeDocument {
     requested: DocumentToken,
     relative: PathBuf,
     absolute: PathBuf,
 }
 
-struct MergeDocumentResult {
+pub(crate) struct MergeDocumentResult {
     path: String,
     merged: Option<Vec<u8>>,
     report: Option<DocumentConflictReportView>,
@@ -42,6 +53,75 @@ fn validate_merged_document(bytes: &[u8], path: &str) -> Result<(), ServiceError
     }
 }
 
+/// Three-way semantic merge of whole documents from raw bytes.
+pub(crate) fn merge_document_bytes(
+    path: &str,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+) -> Result<MergeDocumentResult, ServiceError> {
+    match teff_merge::merge_with(base, ours, theirs, render_summary_for_merge)
+        .map_err(|error| ServiceError::SemanticMerge(error.to_string()))?
+    {
+        MergeOutcome::Clean(bytes) => {
+            validate_merged_document(&bytes, path)?;
+            Ok(MergeDocumentResult {
+                path: path.to_owned(),
+                merged: Some(bytes),
+                report: None,
+            })
+        }
+        MergeOutcome::Conflicts(report) => Ok(MergeDocumentResult {
+            path: path.to_owned(),
+            merged: None,
+            report: Some(document_conflict_view(path, report)),
+        }),
+    }
+}
+
+/// Applies an explicit service conflict plan to raw three-way inputs.
+pub(crate) fn resolve_document_bytes(
+    path: &str,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    plan: &SemanticConflictPlan,
+) -> Result<Vec<u8>, ServiceError> {
+    resolve_with_core_plan(path, base, ours, theirs, &convert_plan(plan)?)
+}
+
+/// Applies an already-converted core plan and validates the rebuilt document.
+pub(crate) fn resolve_with_core_plan(
+    path: &str,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    plan: &ConflictPlan,
+) -> Result<Vec<u8>, ServiceError> {
+    let bytes = match teff_merge::resolve_with(base, ours, theirs, plan, render_summary_for_merge) {
+        Ok(bytes) => bytes,
+        Err(error) => Err(match error {
+            ResolveError::MissingBodyChoice { .. }
+            | ResolveError::ExtraBodyChoice { .. }
+            | ResolveError::MissingDiscussionChoice { .. }
+            | ResolveError::ExtraDiscussionChoice { .. }
+            | ResolveError::UnavailableChoice { .. } => {
+                ServiceError::InvalidConflictPlan(error.to_string())
+            }
+            ResolveError::MarkerAssociation { .. } => {
+                ServiceError::SemanticResolution(error.to_string())
+            }
+            ResolveError::Merge(MergeError::Input(_) | MergeError::Codec(_)) => {
+                ServiceError::SemanticMerge(error.to_string())
+            }
+            ResolveError::Merge(_) => ServiceError::SemanticResolution(error.to_string()),
+        })?,
+    };
+    validate_merged_document(&bytes, path)?;
+    Ok(bytes)
+}
+
+#[cfg(feature = "native")]
 fn guard_clean_expected_head(
     git: &Git,
     operation: &'static str,
@@ -69,6 +149,7 @@ fn guard_clean_expected_head(
     Ok(())
 }
 
+#[cfg(feature = "native")]
 fn prepare_documents(
     git: &Git,
     requested: &[DocumentToken],
@@ -209,7 +290,7 @@ fn document_conflict_view(path: &str, report: ConflictReport) -> DocumentConflic
     }
 }
 
-fn document_merge_view(result: &MergeDocumentResult) -> SemanticDocumentMergeView {
+pub(crate) fn document_merge_view(result: &MergeDocumentResult) -> SemanticDocumentMergeView {
     SemanticDocumentMergeView {
         path: result.path.clone(),
         status: if result.report.is_some() {
@@ -222,6 +303,7 @@ fn document_merge_view(result: &MergeDocumentResult) -> SemanticDocumentMergeVie
     }
 }
 
+#[cfg(feature = "native")]
 fn clean_view(
     status: &str,
     ours: &str,
@@ -243,6 +325,7 @@ fn clean_view(
     }
 }
 
+#[cfg(feature = "native")]
 fn conflict_view(
     ours: &str,
     base: &str,
@@ -267,6 +350,7 @@ fn conflict_view(
     }
 }
 
+#[cfg(feature = "native")]
 fn merge_document(
     git: &Git,
     base_commit: &str,
@@ -285,23 +369,7 @@ fn merge_document(
             actual: ours_token,
         });
     }
-    match teff_merge::merge_with(&base, &ours, &theirs, render_summary_for_merge)
-        .map_err(|error| ServiceError::SemanticMerge(error.to_string()))?
-    {
-        MergeOutcome::Clean(bytes) => {
-            validate_merged_document(&bytes, &document.requested.path)?;
-            Ok(MergeDocumentResult {
-                path: document.requested.path.clone(),
-                merged: Some(bytes),
-                report: None,
-            })
-        }
-        MergeOutcome::Conflicts(report) => Ok(MergeDocumentResult {
-            path: document.requested.path.clone(),
-            merged: None,
-            report: Some(document_conflict_view(&document.requested.path, report)),
-        }),
-    }
+    merge_document_bytes(&document.requested.path, &base, &ours, &theirs)
 }
 
 fn convert_plan(plan: &SemanticConflictPlan) -> Result<ConflictPlan, ServiceError> {
@@ -345,6 +413,7 @@ fn convert_plan(plan: &SemanticConflictPlan) -> Result<ConflictPlan, ServiceErro
     Ok(core)
 }
 
+#[cfg(feature = "native")]
 fn resolve_document(
     git: &Git,
     base_commit: &str,
@@ -356,30 +425,10 @@ fn resolve_document(
     let base = git.read_document_bytes(base_commit, &document.relative)?;
     let ours = git.read_document_bytes(ours_commit, &document.relative)?;
     let theirs = git.read_document_bytes(theirs_commit, &document.relative)?;
-    match teff_merge::resolve_with(&base, &ours, &theirs, plan, render_summary_for_merge) {
-        Ok(bytes) => {
-            validate_merged_document(&bytes, &document.requested.path)?;
-            Ok(bytes)
-        }
-        Err(error) => Err(match error {
-            ResolveError::MissingBodyChoice { .. }
-            | ResolveError::ExtraBodyChoice { .. }
-            | ResolveError::MissingDiscussionChoice { .. }
-            | ResolveError::ExtraDiscussionChoice { .. }
-            | ResolveError::UnavailableChoice { .. } => {
-                ServiceError::InvalidConflictPlan(error.to_string())
-            }
-            ResolveError::MarkerAssociation { .. } => {
-                ServiceError::SemanticResolution(error.to_string())
-            }
-            ResolveError::Merge(MergeError::Input(_) | MergeError::Codec(_)) => {
-                ServiceError::SemanticMerge(error.to_string())
-            }
-            ResolveError::Merge(_) => ServiceError::SemanticResolution(error.to_string()),
-        }),
-    }
+    resolve_with_core_plan(&document.requested.path, &base, &ours, &theirs, plan)
 }
 
+#[cfg(feature = "native")]
 fn conflict_entries_paths(conflicts: &[ConflictEntry]) -> Vec<String> {
     conflicts
         .iter()
@@ -387,6 +436,7 @@ fn conflict_entries_paths(conflicts: &[ConflictEntry]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "native")]
 fn finish_prepared_merge(
     git: &Git,
     ours: &str,
@@ -448,6 +498,7 @@ fn finish_prepared_merge(
     ))
 }
 
+#[cfg(feature = "native")]
 fn target_document_results(
     git: &Git,
     target_commit: &str,
@@ -466,6 +517,7 @@ fn target_document_results(
     Ok(results)
 }
 
+#[cfg(feature = "native")]
 fn complete_with_prepared_merge(
     git: &Git,
     expected_head: &str,
@@ -578,6 +630,7 @@ fn complete_with_prepared_merge(
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn semantic_merge(
     path: &Path,
     request: &SemanticMergeRequest,
@@ -625,6 +678,7 @@ pub(crate) fn semantic_merge(
     )
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn resolve_semantic_conflicts(
     path: &Path,
     request: &ResolveSemanticConflictsRequest,

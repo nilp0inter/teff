@@ -74,7 +74,7 @@ describe("reviewing a document", () => {
     expect(store.openDiscussionCount).toBe(1);
     const remaining = store.view!.discussions[0]!;
     await store.decideProposal(remaining, remaining.proposals[1]!.version.id, "accept");
-    const saved = await store.backend.reloadDocument(store.documentPath);
+    const saved = await store.documents!.reloadDocument(store.documentPath);
     expect(saved.body).toBe("Hi world\n");
     expect(saved.discussions[0]!.thread_status).toBe("resolved");
     expect(store.selectedDiscussionId).toBeNull();
@@ -101,7 +101,7 @@ describe("reviewing a document", () => {
     await store.commitInlineSuggestion();
     const thread = store.view!.discussions[0]!;
     const id = thread.proposals[0]!.version.id;
-    await store.backend.decide(store.documentPath, store.view!.content_token, {
+    await store.documents!.decide(store.documentPath, store.view!.content_token, {
       discussion_id: thread.id, actor: "External reviewer", version_id: id,
       decision: "accept", seen_versions: [],
     });
@@ -128,7 +128,7 @@ describe("reviewing a document", () => {
     expect(store.view!.discussions[1]!.proposals[0]!.verdict).toBe("pending");
     expect(store.openDiscussionCount).toBe(2);
     await store.replyToDiscussion(thread.id, "Check the nested note first");
-    const saved = await store.backend.reloadDocument(store.documentPath);
+    const saved = await store.documents!.reloadDocument(store.documentPath);
     expect(saved.discussions[1]!.events.at(-1)?.text).toBe("Check the nested note first");
   });
 
@@ -144,7 +144,7 @@ describe("reviewing a document", () => {
     expect(await store.previewAll(choice)).toBe(true);
     const expected = choice === "accept" ? "Welcome world\n" : "Hello café\n";
     expect(store.bulkReview!.body).toBe(expected);
-    expect((await store.backend.reloadDocument(store.documentPath)).content_token).toBe(token);
+    expect((await store.documents!.reloadDocument(store.documentPath)).content_token).toBe(token);
     expect(await store.confirmReview()).toBe(true);
     expect(store.view!.body).toBe(expected);
     expect(store.openDiscussionCount).toBe(0);
@@ -188,7 +188,7 @@ describe("reviewing a document", () => {
     store.startDraftComment();
     store.draftComment!.text = "Which world?";
     const edit = async (start: number, end: number, text: string) => {
-      await store.backend.directEdit(store.documentPath, store.view!.content_token, {
+      await store.documents!.directEdit(store.documentPath, store.view!.content_token, {
         edits: [{ start, end, replacement: Array.from(new TextEncoder().encode(text)) }],
       });
       await store.reloadDocument(true);

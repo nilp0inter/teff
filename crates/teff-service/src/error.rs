@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use teff_core::{DomainError, HistoryError};
 use teff_format::CodecError;
+#[cfg(feature = "native")]
 use teff_git::GitError;
 
 #[derive(Debug)]
@@ -48,6 +49,7 @@ pub enum ServiceError {
     Format(String),
     Domain(DomainError),
     History(HistoryError),
+    #[cfg(feature = "native")]
     Git(GitError),
     Serialization(String),
     AtomicWrite {
@@ -96,6 +98,7 @@ impl ServiceError {
             Self::Format(_) => "format_error",
             Self::Domain(_) => "domain_refusal",
             Self::History(_) => "history_error",
+            #[cfg(feature = "native")]
             Self::Git(_) => "git_error",
             Self::Serialization(_) => "serialization_error",
             Self::AtomicWrite { .. } => "atomic_write_error",
@@ -174,6 +177,7 @@ impl fmt::Display for ServiceError {
             Self::Format(message) => write!(formatter, "format error: {message}"),
             Self::Domain(error) => error.fmt(formatter),
             Self::History(error) => error.fmt(formatter),
+            #[cfg(feature = "native")]
             Self::Git(error) => error.fmt(formatter),
             Self::Serialization(message) => write!(formatter, "serialization error: {message}"),
             Self::AtomicWrite { path, source } => {
@@ -232,6 +236,7 @@ impl From<HistoryError> for ServiceError {
     }
 }
 
+#[cfg(feature = "native")]
 impl From<GitError> for ServiceError {
     fn from(error: GitError) -> Self {
         Self::Git(error)

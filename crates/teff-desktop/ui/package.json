@@ -2,12 +2,17 @@
   "name": "teff-desktop-ui",
   "private": true,
   "version": "0.1.1",
+  "packageManager": "pnpm@12.9.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
+    "dev:hosted": "vite --mode hosted --host 127.0.0.1",
     "build": "svelte-check --tsconfig ./tsconfig.json && vite build",
+    "build:engine": "node scripts/build-engine.mjs",
+    "build:hosted": "npm run build:engine && npm run typecheck && vite build --mode hosted",
     "typecheck": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit",
     "test": "vitest run",
+    "test:hosted": "playwright test --config playwright.config.ts",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
@@ -30,6 +35,7 @@
     "svelte": "5.61.1"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.1",
     "@sveltejs/vite-plugin-svelte": "7.3.3",
     "@tauri-apps/cli": "2.13.1",
     "@types/markdown-it": "14.2.0",

@@ -133,12 +133,7 @@ pub(crate) fn commit_signed(
             });
         }
         let loaded = LoadedDocument::load(raw)?;
-        if !loaded.core_document().valid() {
-            return Err(ServiceError::Validation(format!(
-                "document {} is not valid for commit",
-                document.path
-            )));
-        }
+        loaded.ensure_valid_for_commit(&document.path)?;
         stage_paths.push(relative.clone());
     }
 

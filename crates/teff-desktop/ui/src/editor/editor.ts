@@ -79,6 +79,8 @@ import {
   type OutlineHeading,
   type RenderedSourceMap,
 } from "./rendered";
+import type { HostedPresentationPolicy } from "./hostedPresentation";
+import { applyHostedPresentationToElement, sanitizeLinkHref } from "./hostedPresentation";
 import { bodyToDoc, docToBody } from "./schema";
 
 export type EditorSurfaceMode = "rendered" | "source";
@@ -435,6 +437,7 @@ export interface TeffEditorOptions {
   onEditProposal?: (discussionId: string, versionId: string, offset: number) => boolean;
   onDiscussionClick?: (discussionId: string | null, focusReply: boolean) => void;
   onMappingError?: (message: string) => void;
+  presentation?: HostedPresentationPolicy | undefined;
 }
 
 export class TeffEditor {
@@ -457,6 +460,7 @@ export class TeffEditor {
   private historyGroupActive = false;
   private historyLastTime = 0;
   private readonly options: TeffEditorOptions;
+  private cleanupPresentation: (() => void) | null = null;
 
   constructor(options: TeffEditorOptions) {
     this.options = options;
@@ -465,6 +469,7 @@ export class TeffEditor {
     this.sourceBody = options.initialBody;
     const state = this.buildState(options.initialBody);
     this.view = this.createView(state);
+    this.applyPresentation();
     window.addEventListener("mousedown", this.handleOutsideMouseDown);
     this.emitOutline();
     this.emitFormatState();
@@ -1942,9 +1947,11 @@ export class TeffEditor {
       this.dispatchHistoryBoundary(transaction);
       return true;
     }
+    const safeHref = sanitizeLinkHref(trimmed);
+    if (!safeHref) return false;
     if (from === to) {
-      const textNode = RENDERED_SCHEMA.text(trimmed, [
-        linkType.create({ href: trimmed, title: null }),
+      const textNode = RENDERED_SCHEMA.text(safeHref, [
+        linkType.create({ href: safeHref, title: null }),
       ]);
       this.dispatchHistoryBoundary(
         state.tr.replaceSelectionWith(textNode, false),
@@ -1953,9 +1960,20 @@ export class TeffEditor {
     }
     const tr = state.tr
       .removeMark(from, to, linkType)
-      .addMark(from, to, linkType.create({ href: trimmed, title: null }));
+      .addMark(from, to, linkType.create({ href: safeHref, title: null }));
     this.dispatchHistoryBoundary(tr);
     return true;
+  }
+
+  private applyPresentation(): void {
+    this.cleanupPresentation?.();
+    this.cleanupPresentation = null;
+    if (this.options.presentation && this.mode === "rendered") {
+      this.cleanupPresentation = applyHostedPresentationToElement(
+        this.view.dom,
+        this.options.presentation,
+      );
+    }
   }
 
   findMatches(query: string): SearchMatch[] {
@@ -1993,6 +2011,8 @@ export class TeffEditor {
   }
 
   destroy(): void {
+    this.cleanupPresentation?.();
+    this.cleanupPresentation = null;
     window.removeEventListener("mousedown", this.handleOutsideMouseDown);
     this.view.destroy();
   }

@@ -90,22 +90,31 @@
           Shown as the author on comments, replies, and suggestions. Git commit
           signatures remain managed by your local Git configuration.
         </p>
-        <form
-          class="inline-form"
-          onsubmit={(event) => {
-            event.preventDefault();
-            saveActor();
-          }}
-        >
-          <input
-            type="text"
-            class="input"
-            placeholder="Your display name"
-            bind:value={actorInput}
-          />
-          <button type="submit" class="btn btn-primary">Save</button>
-        </form>
-        {#if store.gitIdentity.name}
+        {#if store.isHosted}
+          <p class="git-hint">
+            <span>
+              Signed in as <strong>{store.effectiveActor}</strong>. Review
+              attribution uses your GitHub login.
+            </span>
+          </p>
+        {:else}
+          <form
+            class="inline-form"
+            onsubmit={(event) => {
+              event.preventDefault();
+              saveActor();
+            }}
+          >
+            <input
+              type="text"
+              class="input"
+              placeholder="Your display name"
+              bind:value={actorInput}
+            />
+            <button type="submit" class="btn btn-primary">Save</button>
+          </form>
+        {/if}
+        {#if !store.isHosted && store.gitIdentity.name}
           <div class="git-hint">
             <span>
               Git config: <strong>{store.gitIdentity.name}</strong>

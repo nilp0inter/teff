@@ -46,8 +46,53 @@ impl LoadedDocument {
         })
     }
 
+    pub(crate) fn raw(&self) -> &[u8] {
+        &self.raw
+    }
+
+    pub(crate) fn into_raw(self) -> Vec<u8> {
+        self.raw
+    }
+
     pub(crate) fn core_document(&self) -> &CoreDocument {
         &self.state.doc
+    }
+
+    /// Commit-permitted check: valid content and not ambiguous. Valid
+    /// desynchronization and unresolved reviews remain publishable.
+    pub(crate) fn ensure_valid_for_commit(&self, path: &str) -> Result<(), ServiceError> {
+        if !self.state.doc.valid() || self.is_ambiguous() {
+            return Err(ServiceError::Validation(format!(
+                "document {path} is not valid for commit"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn quarantine_view(&self) -> QuarantineView {
+        let core_quarantine = self.state.quarantine();
+        QuarantineView {
+            affected_discussions: core_quarantine
+                .affected_discussions
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            commit_blocked: core_quarantine.commit_blocked || !self.state.doc.valid(),
+            ordinary_writes_disabled: core_quarantine.ordinary_writes_disabled,
+            preserved_raw_document: core_quarantine.preserved_raw_document.is_some(),
+            spans: self
+                .format
+                .quarantine()
+                .iter()
+                .map(|region| QuarantineSpanView {
+                    span: SpanView {
+                        start: region.span.start,
+                        end: region.span.end,
+                    },
+                    kind: format!("{:?}", region.kind),
+                })
+                .collect(),
+        }
     }
 
     pub(crate) fn is_ambiguous(&self) -> bool {
@@ -130,29 +175,7 @@ impl LoadedDocument {
             ValidationOutcome::Desynchronized { .. } => "desynchronized",
             ValidationOutcome::Invalid { .. } => "invalid",
         };
-        let core_quarantine = self.state.quarantine();
-        let quarantine = QuarantineView {
-            affected_discussions: core_quarantine
-                .affected_discussions
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            commit_blocked: core_quarantine.commit_blocked || !self.state.doc.valid(),
-            ordinary_writes_disabled: core_quarantine.ordinary_writes_disabled,
-            preserved_raw_document: core_quarantine.preserved_raw_document.is_some(),
-            spans: self
-                .format
-                .quarantine()
-                .iter()
-                .map(|region| QuarantineSpanView {
-                    span: SpanView {
-                        start: region.span.start,
-                        end: region.span.end,
-                    },
-                    kind: format!("{:?}", region.kind),
-                })
-                .collect(),
-        };
+        let quarantine = self.quarantine_view();
         let structure_ok = match &self.state.doc {
             CoreDocument::Parsed { structure_ok, .. } => *structure_ok,
             CoreDocument::Ambiguous { .. } => false,

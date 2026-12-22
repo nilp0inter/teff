@@ -94,6 +94,7 @@
       onOutlineChange: (headings) => {
         store.outline = headings;
       },
+      presentation: store.createPresentationPolicy() ?? undefined,
       onSuggestEdit: (capture) => {
         store.startDraftSuggestion(capture);
         requestAnimationFrame(reportAnchors);

@@ -591,3 +591,51 @@ pub struct ReviewRequest {
     pub steps: Vec<ReviewStep>,
     pub preview: bool,
 }
+
+/// Storage-independent document operation for the byte facade.
+pub enum DocumentOperation<'a> {
+    AddComment(&'a AddCommentRequest),
+    Reply(&'a ReplyRequest),
+    Reopen(&'a ReopenRequest),
+    Resolve(&'a ResolveRequest),
+    Suggest(&'a SuggestRequest),
+    AddSuggestion(&'a AddSuggestionRequest),
+    Reattach(&'a ReattachRequest),
+    Decide(&'a DecideRequest),
+    ApplyAccepted(&'a ApplyAcceptedRequest),
+    DirectEdit(&'a DirectEditRequest),
+    DesktopDirectEdit(&'a DirectEditRequest),
+    Review(&'a ReviewRequest),
+}
+
+/// Projected document produced by a byte-facade mutation.
+pub struct ByteMutation {
+    pub document: crate::bytes::ByteDocument,
+    pub preview: bool,
+}
+
+impl fmt::Debug for ByteMutation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ByteMutation")
+            .field("document", &self.document)
+            .field("preview", &self.preview)
+            .finish()
+    }
+}
+
+/// Projected document and audit receipt produced by byte-facade recovery.
+pub struct ByteRecovery {
+    pub document: crate::bytes::ByteDocument,
+    pub receipt: RecoveryReceipt,
+}
+
+impl fmt::Debug for ByteRecovery {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ByteRecovery")
+            .field("document", &self.document)
+            .field("receipt", &self.receipt)
+            .finish()
+    }
+}
