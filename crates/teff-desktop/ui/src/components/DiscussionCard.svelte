@@ -112,9 +112,12 @@
     return first?.actor ?? "Reviewer";
   });
 
+  const primaryActorDisplay = $derived(store.displayActor(primaryActor));
+
   const actorInitials = $derived(
-    primaryActor
+    primaryActorDisplay
       .trim()
+      .replace(/^@/, "")
       .split(/\s+/)
       .slice(0, 2)
       .map((part) => part[0] ?? "")
@@ -361,7 +364,7 @@
         {actorInitials}
       </span>
       <div class="author-meta">
-        <span class="author-name">{primaryActor}</span>
+        <span class="author-name" title={primaryActor}>{primaryActorDisplay}</span>
         <span class="thread-kind">
           {#if isResolved}
             Resolved
@@ -529,7 +532,7 @@
                 <ReviewText inline text={effect.effect === "" ? "(delete text)" : compactSnippet(effect.effect, 80)} />
               </span>
               <span class="muted">
-                chosen by {effect.contributors.join(", ")}
+                chosen by {effect.contributors.map((c) => store.displayActor(c)).join(", ")}
               </span>
             </button>
           {:else}
@@ -538,7 +541,7 @@
                 <ReviewText inline text={effect.effect === "" ? "(delete text)" : compactSnippet(effect.effect, 80)} />
               </span>
               <span class="muted">
-                chosen by {effect.contributors.join(", ")}
+                chosen by {effect.contributors.map((c) => store.displayActor(c)).join(", ")}
               </span>
             </div>
           {/if}
@@ -575,7 +578,7 @@
       <div class="proposal-box verdict-{proposal.verdict}">
         <div class="proposal-top">
           <span class="proposal-verb">{applied ? "Applied" : proposalLabel(proposal)}</span>
-          <span class="proposal-by">by {eventActorForProposal(proposal)}</span>
+          <span class="proposal-by" title={eventActorForProposal(proposal)}>by {store.displayActor(eventActorForProposal(proposal))}</span>
           {#if applied}
             <span class="verdict-pill verdict-accepted">applied</span>
           {:else if proposal.verdict === "rejected"}
@@ -646,7 +649,7 @@
         {@const busy = messageBusyId === message.id}
         <div class="message" class:is-reply={idx > 0 || message.kind === "reply"}>
           {#if idx > 0 || message.kind === "reply"}
-            <div class="message-author">{message.actor}</div>
+            <div class="message-author" title={message.actor}>{store.displayActor(message.actor)}</div>
           {/if}
 
           {#if editingId === message.id}
@@ -726,7 +729,7 @@
                   <span
                     class="reaction-pill"
                     class:is-mine={reacted}
-                    title={reaction.actors.join(", ")}
+                    title={reaction.actors.map((a) => store.displayActor(a)).join(", ")}
                   >
                     <span>{reaction.name}</span>
                     <span class="reaction-count">{reaction.count}</span>

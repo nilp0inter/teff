@@ -20,15 +20,22 @@ fn to_bindgen_error(error: serde_wasm_bindgen::Error) -> JsError {
     JsError::new(&format!("engine serialization error: {error}"))
 }
 
+fn to_js_value<T: Serialize>(value: &T) -> Result<JsValue, serde_wasm_bindgen::Error> {
+    // Match serde_json's wire contract: Option::None -> null and maps -> plain
+    // objects, while keeping serialize_bytes_as_arrays = false so whole
+    // documents remain Uint8Array.
+    let serializer = serde_wasm_bindgen::Serializer::new()
+        .serialize_missing_as_null(true)
+        .serialize_maps_as_objects(true);
+    value.serialize(&serializer)
+}
+
 fn to_js_error(error: ServiceError) -> JsError {
     let body = serde_json::json!({
         "code": error.code(),
         "message": error.to_string(),
     });
-    // Maps must serialize as plain objects; the default ES6 Map would hide
-    // `code`/`message` from the worker's catch handler.
-    let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
-    match body.serialize(&serializer) {
+    match to_js_value(&body) {
         Ok(value) => wasm_bindgen::throw_val(value),
         Err(_) => JsError::new(&format!("engine error: {error}")),
     }
@@ -68,7 +75,7 @@ fn mutation_wire(document: ByteDocument, preview: bool, path: &str) -> JsValue {
         preview,
         view,
     };
-    serde_wasm_bindgen::to_value(&wire).expect("mutation wire is serializable")
+    to_js_value(&wire).expect("mutation wire is serializable")
 }
 
 /// Inspect raw bytes. Returns the standard document view only; the input bytes
@@ -76,14 +83,14 @@ fn mutation_wire(document: ByteDocument, preview: bool, path: &str) -> JsValue {
 #[wasm_bindgen]
 pub fn document_view(path: &str, raw: &[u8]) -> Result<JsValue, JsError> {
     let document = ByteDocument::from_bytes(raw.to_vec()).map_err(to_js_error)?;
-    serde_wasm_bindgen::to_value(&document.view(path)).map_err(to_bindgen_error)
+    to_js_value(&document.view(path)).map_err(to_bindgen_error)
 }
 
 /// Readable-document check over raw bytes.
 #[wasm_bindgen]
 pub fn check(path: &str, raw: &[u8], strict: bool) -> Result<JsValue, JsError> {
     let document = ByteDocument::from_bytes(raw.to_vec()).map_err(to_js_error)?;
-    serde_wasm_bindgen::to_value(&document.check(path, strict)).map_err(to_bindgen_error)
+    to_js_value(&document.check(path, strict)).map_err(to_bindgen_error)
 }
 
 /// Publication validity check: exact token plus commit-permitted content.
@@ -202,7 +209,7 @@ pub fn recover(
         view,
         receipt: recovery.receipt,
     };
-    serde_wasm_bindgen::to_value(&wire).map_err(to_bindgen_error)
+    to_js_value(&wire).map_err(to_bindgen_error)
 }
 
 /// Three-way semantic merge of whole documents. Returns the per-document view
@@ -221,7 +228,7 @@ pub fn semantic_merge(
         merged: view.merged.map(serde_bytes::ByteBuf::from),
         conflict_report: view.conflict_report,
     };
-    serde_wasm_bindgen::to_value(&wire).map_err(to_bindgen_error)
+    to_js_value(&wire).map_err(to_bindgen_error)
 }
 
 /// Applies an explicit conflict plan and returns the resolved raw bytes.
@@ -237,7 +244,7 @@ pub fn resolve_semantic_conflicts(
     let document = ByteDocument::resolve_semantic_conflicts(path, base, ours, theirs, &plan)
         .map_err(to_js_error)?;
     let bytes = serde_bytes::ByteBuf::from(document.into_bytes());
-    serde_wasm_bindgen::to_value(&bytes).map_err(to_bindgen_error)
+    to_js_value(&bytes).map_err(to_bindgen_error)
 }
 
 /// Engine crate version for diagnostics.

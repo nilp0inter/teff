@@ -115,7 +115,11 @@
         if (store.marginFilter === "resolved" && d.thread_status !== "resolved") return false;
         if (store.marginFilter === "mine" && !forYou(d, store.effectiveActor)) return false;
         if (store.marginFilter === "unread" && !store.unread.has(d.id) && store.selectedDiscussionId !== d.id) return false;
-        return !query || d.events.some((e) => e.actor?.toLowerCase().includes(query)) ||
+        return !query ||
+          d.events.some((e) =>
+            e.actor?.toLowerCase().includes(query) ||
+            store.displayActor(e.actor).toLowerCase().includes(query),
+          ) ||
           messages(d).some((m) => m.text.toLowerCase().includes(query)) ||
           store.proposalChoices(d).some((p) => p.version.effect.toLowerCase().includes(query));
       }).sort((a, b) => (b.events.at(-1)?.id ?? "").localeCompare(a.events.at(-1)?.id ?? ""));
@@ -216,7 +220,7 @@
           }}>
           <div class="composer-head">
             <MessageSquarePlus size={14} /> New comment
-            <span class="composer-actor">{store.effectiveActor}</span>
+            <span class="composer-actor" title={store.effectiveActor}>{store.displayActor(store.effectiveActor)}</span>
           </div>
           {#if store.draftComment.excerpt}
             <div class="composer-excerpt">

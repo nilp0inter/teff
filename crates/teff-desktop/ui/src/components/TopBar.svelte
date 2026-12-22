@@ -17,6 +17,7 @@
   } from "@lucide/svelte";
   import type { InteractionMode } from "../editor/editor";
   import type { TeffStore } from "../state/appStore.svelte";
+  import AppMenuBar from "./AppMenuBar.svelte";
 
   interface Props {
     store: TeffStore;
@@ -35,11 +36,12 @@
   ];
 
   const actorInitials = $derived.by(() => {
-    const parts = store.effectiveActor.trim().split(/\s+/);
+    const label = store.displayActor(store.effectiveActor).replace(/^@/, "").trim();
+    const parts = label.split(/\s+/);
     if (parts.length >= 2) {
       return `${parts[0]?.[0] ?? ""}${parts[1]?.[0] ?? ""}`.toUpperCase();
     }
-    return store.effectiveActor.slice(0, 2).toUpperCase() || "ME";
+    return label.slice(0, 2).toUpperCase() || "ME";
   });
 
   const syncBadge = $derived.by(() => {
@@ -108,53 +110,60 @@
       <span class="brand-dot"></span>
     </div>
 
-    <nav class="breadcrumbs" aria-label="Document location">
-      <button
-        type="button"
-        class="crumb crumb-workspace"
-        onclick={() => (store.quickSwitcherOpen = true)}
-        title="Switch file or workspace (Mod+P)"
-      >
-        {store.workspace?.name ?? "No workspace"}
-      </button>
-
-      {#if store.currentFileName}
-        <ChevronRight size={13} class="crumb-sep" />
-        <button
-          type="button"
-          class="crumb crumb-doc"
-          onclick={() => (store.quickSwitcherOpen = true)}
-          title={store.documentPath}
-        >
-          {store.currentFileName}
-        </button>
-      {/if}
-    </nav>
-
-    {#if store.view !== null}
-      <div class="save-pill" title="Auto-save status">
-        {#if store.suggestionError}
-          <button type="button" class="btn btn-sm" onclick={() => void store.retrySuggestions()}>
-            Not saved. Retry
+    <div class="doc-chrome">
+      <div class="doc-title-row">
+        <nav class="breadcrumbs" aria-label="Document location">
+          <button
+            type="button"
+            class="crumb crumb-workspace"
+            onclick={() => {
+              if (store.isHosted) store.hostedRepoModalOpen = true;
+              else store.quickSwitcherOpen = true;
+            }}
+            title={store.isHosted ? "Switch repository or browser draft" : "Switch file or workspace (Mod+P)"}
+          >
+            {store.workspace?.name ?? "No workspace"}
           </button>
-        {:else if store.busy}
-          <Loader2 size={13} class="spin" />
-          <span>{store.busyLabel || "Working..."}</span>
-        {:else if store.saveState === "saving"}
-          <Loader2 size={13} class="spin" />
-          <span>Saving</span>
-        {:else if store.suggestionDirty}
-          <span class="dot dot-dirty"></span>
-          <span>Saving</span>
-        {:else if store.saveState === "dirty"}
-          <span class="dot dot-dirty"></span>
-          <span>Editing</span>
-        {:else}
-          <CheckCircle2 size={13} class="ok-icon" />
-          <span>Saved</span>
+          {#if store.currentFileName}
+            <ChevronRight size={13} class="crumb-sep" />
+            <button
+              type="button"
+              class="crumb crumb-doc"
+              onclick={() => (store.quickSwitcherOpen = true)}
+              title={store.documentPath}
+            >
+              {store.currentFileName}
+            </button>
+          {/if}
+        </nav>
+
+        {#if store.view !== null}
+          <div class="save-pill" title="Auto-save status">
+            {#if store.suggestionError}
+              <button type="button" class="btn btn-sm" onclick={() => void store.retrySuggestions()}>
+                Not saved. Retry
+              </button>
+            {:else if store.busy}
+              <Loader2 size={13} class="spin" />
+              <span>{store.busyLabel || "Working..."}</span>
+            {:else if store.saveState === "saving"}
+              <Loader2 size={13} class="spin" />
+              <span>Saving</span>
+            {:else if store.suggestionDirty}
+              <span class="dot dot-dirty"></span>
+              <span>Saving</span>
+            {:else if store.saveState === "dirty"}
+              <span class="dot dot-dirty"></span>
+              <span>Editing</span>
+            {:else}
+              <CheckCircle2 size={13} class="ok-icon" />
+              <span>Saved</span>
+            {/if}
+          </div>
         {/if}
       </div>
-    {/if}
+      <AppMenuBar {store} />
+    </div>
   </div>
 
   <div class="topbar-center">
@@ -298,7 +307,7 @@
     <button
       type="button"
       class="avatar-btn"
-      title={`Signed in as ${store.effectiveActor} — Settings`}
+      title={`Signed in as ${store.displayActor(store.effectiveActor)} — Settings`}
       aria-label="Identity and settings"
       onclick={() => (store.settingsModalOpen = true)}
     >
@@ -330,9 +339,9 @@
   }
 
   .topbar {
-    height: 50px;
-    min-height: 50px;
-    flex: 0 0 50px;
+    height: 54px;
+    min-height: 54px;
+    flex: 0 0 54px;
     padding: 0 14px;
     display: grid;
     grid-template-columns: 1fr auto 1fr;
@@ -343,6 +352,21 @@
     border-bottom: 1px solid var(--border-subtle);
     z-index: 30;
     user-select: none;
+  }
+
+  .doc-chrome {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .doc-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
   }
 
   .topbar-left,

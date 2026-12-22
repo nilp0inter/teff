@@ -1,17 +1,39 @@
 <script lang="ts">
-  import { X, Upload, GitBranch, FolderGit2 } from "@lucide/svelte";
+  import { X, Upload, GitBranch, FolderGit2, Search } from "@lucide/svelte";
   import type { HostedBranch, HostedRepository, WorkspaceExportBundle } from "../api/hostedTypes";
   import type { TeffStore } from "../state/appStore.svelte";
-  import { focusDialog } from "../ui/actions";
+  import { focusDialog, focusOnMount } from "../ui/actions";
 
   let { store }: { store: TeffStore } = $props();
   let loading = $state(false);
   let error = $state<string | null>(null);
-  let repos = $state<{ node_id: string; name: string; full_name: string; owner: { login: string }; default_branch: string; archived: boolean; disabled: boolean }[]>([]);
+  let searchQuery = $state("");
+  let repos = $state<
+    {
+      node_id: string;
+      name: string;
+      full_name: string;
+      owner: { login: string };
+      default_branch: string;
+      archived: boolean;
+      disabled: boolean;
+    }[]
+  >([]);
   let selectedRepo = $state<HostedRepository | null>(null);
   let branches = $state<HostedBranch[]>([]);
   let selectedBranch = $state<string>("");
   let loadedOnce = $state(false);
+
+  const normalizedQuery = $derived(searchQuery.trim().toLowerCase());
+  const filteredRepos = $derived.by(() => {
+    if (!normalizedQuery) return repos;
+    return repos.filter((r) => r.full_name.toLowerCase().includes(normalizedQuery));
+  });
+  const directLookupPair = $derived.by(() => {
+    const trimmed = searchQuery.trim();
+    const match = /^([^/\s]+)\/([^/\s]+)$/.exec(trimmed);
+    return match ? { owner: match[1]!, name: match[2]! } : null;
+  });
 
   async function loadInstalledRepos(): Promise<void> {
     const hb = store.hostedBackend;
@@ -20,12 +42,16 @@
     error = null;
     try {
       const installations = await hb.listInstallations();
-      const collected: typeof repos = [];
+      const byId = new Map<string, (typeof repos)[number]>();
       for (const inst of installations) {
         const list = await hb.listInstallationRepos(inst.id);
-        collected.push(...list);
+        for (const repo of list) {
+          byId.set(repo.node_id, repo);
+        }
       }
-      repos = collected;
+      repos = [...byId.values()].sort((a, b) =>
+        a.full_name.localeCompare(b.full_name, undefined, { sensitivity: "base" }),
+      );
       loadedOnce = true;
     } catch (err) {
       error = err instanceof Error ? err.message : "Could not load repositories";
@@ -149,17 +175,51 @@
               <a href={store.hostedBackend?.bootstrap.github_install_url} target="_blank" rel="noopener noreferrer">Install the GitHub App</a>.
             </p>
           {:else}
-            <ul class="list">
-              {#each repos as r (r.node_id)}
-                <li>
-                  <button type="button" class="row-btn" class:selected={selectedRepo?.repository_id === r.node_id} onclick={() => void chooseRepo(r.owner.login, r.name)}>
-                    <strong>{r.full_name}</strong>
-                    {#if r.archived}<small>archived</small>{/if}
-                    {#if r.disabled}<small>disabled</small>{/if}
-                  </button>
-                </li>
-              {/each}
-            </ul>
+            <div class="search-row">
+              <Search size={14} />
+              <input
+                type="search"
+                bind:value={searchQuery}
+                placeholder="Filter repositories or enter owner/repo..."
+                aria-label="Search repositories"
+                use:focusOnMount
+              />
+              <span class="count">
+                {normalizedQuery ? `${filteredRepos.length} of ${repos.length}` : `${repos.length}`}
+              </span>
+            </div>
+
+            {#if filteredRepos.length > 0}
+              <ul class="list">
+                {#each filteredRepos as r (r.node_id)}
+                  <li>
+                    <button
+                      type="button"
+                      class="row-btn"
+                      class:selected={selectedRepo?.repository_id === r.node_id}
+                      onclick={() => void chooseRepo(r.owner.login, r.name)}
+                    >
+                      <strong>{r.full_name}</strong>
+                      {#if r.archived}<small>archived</small>{/if}
+                      {#if r.disabled}<small>disabled</small>{/if}
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {:else}
+              <p class="hint">No loaded repositories match "{searchQuery}".</p>
+            {/if}
+
+            {#if directLookupPair && !filteredRepos.some((r) => r.full_name.toLowerCase() === normalizedQuery)}
+              <button
+                type="button"
+                class="btn"
+                disabled={loading}
+                onclick={() => void chooseRepo(directLookupPair.owner, directLookupPair.name)}
+              >
+                Open {directLookupPair.owner}/{directLookupPair.name}
+              </button>
+            {/if}
           {/if}
 
           {#if selectedRepo}
@@ -209,7 +269,10 @@
   .body { padding: 16px 18px; overflow: auto; display: flex; flex-direction: column; gap: 16px; }
   section { display: flex; flex-direction: column; gap: 8px; }
   h3 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
-  .list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow: auto; }
+  .search-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--bg-paper); color: var(--text-muted); }
+  .search-row input { flex: 1 1 auto; border: none; background: transparent; color: var(--text-primary); font: inherit; font-size: 13px; outline: none; }
+  .count { font-size: 11.5px; color: var(--text-muted); white-space: nowrap; }
+  .list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow: auto; }
   .row-btn { width: 100%; text-align: left; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-paper); color: var(--text-primary); cursor: pointer; }
   .row-btn.selected { border-color: var(--accent); background: var(--accent-soft); }
   .row-btn small { display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); margin-left: 6px; font-size: 11.5px; }

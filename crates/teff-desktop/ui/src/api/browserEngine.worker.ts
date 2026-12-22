@@ -71,6 +71,32 @@ function errorInfo(error: unknown): { code: string; message: string } {
   };
 }
 
+function normalizeWasmValue<T>(value: T): T {
+  // Older/default serde-wasm-bindgen builds serialize Option::None as
+  // undefined and maps as ES6 Map. Match serde_json's wire contract (null for
+  // missing fields, plain objects for maps) while keeping Uint8Array intact.
+  if (value === undefined || value === null) return null as T;
+  if (value instanceof Uint8Array) return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeWasmValue(item)) as T;
+  }
+  if (value instanceof Map) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of value.entries()) {
+      out[String(key)] = normalizeWasmValue(entry);
+    }
+    return out as T;
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = normalizeWasmValue(entry);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 function responseBytes(value: unknown): Uint8Array | null {
   if (value instanceof Uint8Array) return value;
   if (
@@ -103,7 +129,9 @@ async function handle(request: WorkerMessage & Record<string, unknown>): Promise
           generation,
           ok: true,
           kind: "view",
-          view: module.document_view(String(request.path), request.raw as Uint8Array),
+          view: normalizeWasmValue(
+            module.document_view(String(request.path), request.raw as Uint8Array),
+          ),
         };
         break;
       case "check":
@@ -112,10 +140,12 @@ async function handle(request: WorkerMessage & Record<string, unknown>): Promise
           generation,
           ok: true,
           kind: "check",
-          check: module.check(
-            String(request.path),
-            request.raw as Uint8Array,
-            Boolean(request.strict),
+          check: normalizeWasmValue(
+            module.check(
+              String(request.path),
+              request.raw as Uint8Array,
+              Boolean(request.strict),
+            ),
           ),
         };
         break;
@@ -128,13 +158,15 @@ async function handle(request: WorkerMessage & Record<string, unknown>): Promise
         response = { id: request.id, generation, ok: true, kind: "validate" };
         break;
       case "prepare": {
-        const mutation = module.prepare(
-          String(request.path),
-          request.raw as Uint8Array,
-          String(request.token),
-          String(request.operation),
-          request.request,
-        ) as { bytes: Uint8Array; preview: boolean; view: unknown };
+        const mutation = normalizeWasmValue(
+          module.prepare(
+            String(request.path),
+            request.raw as Uint8Array,
+            String(request.token),
+            String(request.operation),
+            request.request,
+          ) as { bytes: Uint8Array; preview: boolean; view: unknown },
+        );
         transfer = [mutation.bytes.buffer];
         response = {
           id: request.id,
@@ -146,13 +178,15 @@ async function handle(request: WorkerMessage & Record<string, unknown>): Promise
         break;
       }
       case "recover": {
-        const recovery = module.recover(
-          String(request.path),
-          request.raw as Uint8Array,
-          String(request.token),
-          request.request,
-          (request.restore as Uint8Array | null) ?? undefined,
-        ) as { bytes: Uint8Array; view: unknown; receipt: unknown };
+        const recovery = normalizeWasmValue(
+          module.recover(
+            String(request.path),
+            request.raw as Uint8Array,
+            String(request.token),
+            request.request,
+            (request.restore as Uint8Array | null) ?? undefined,
+          ) as { bytes: Uint8Array; view: unknown; receipt: unknown },
+        );
         transfer = [recovery.bytes.buffer];
         response = {
           id: request.id,
@@ -164,12 +198,14 @@ async function handle(request: WorkerMessage & Record<string, unknown>): Promise
         break;
       }
       case "merge": {
-        const result = module.semantic_merge(
-          String(request.path),
-          request.base as Uint8Array,
-          request.ours as Uint8Array,
-          request.theirs as Uint8Array,
-        ) as { merged: Uint8Array | null };
+        const result = normalizeWasmValue(
+          module.semantic_merge(
+            String(request.path),
+            request.base as Uint8Array,
+            request.ours as Uint8Array,
+            request.theirs as Uint8Array,
+          ) as { merged: Uint8Array | null },
+        );
         const merged = responseBytes(result);
         if (merged) transfer = [merged.buffer];
         response = {

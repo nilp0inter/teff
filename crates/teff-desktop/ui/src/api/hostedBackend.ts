@@ -441,14 +441,36 @@ export function createHostedBackend(options: CreateHostedBackendOptions): Hosted
     async listInstallations() {
       const user = auth.session.user;
       if (!user) throw new BackendError("auth_required", "sign in first");
-      const resp = await proxy.installations(user.id);
-      return resp.installations;
+      const collected: Awaited<ReturnType<typeof proxy.installations>>["installations"] = [];
+      const perPage = 100;
+      for (let page = 1; page <= 20; page += 1) {
+        const resp = await proxy.installations(user.id, page, perPage);
+        collected.push(...resp.installations);
+        if (
+          resp.installations.length < perPage ||
+          collected.length >= resp.total_count
+        ) {
+          break;
+        }
+      }
+      return collected;
     },
     async listInstallationRepos(installationId) {
       const user = auth.session.user;
       if (!user) throw new BackendError("auth_required", "sign in first");
-      const resp = await proxy.repositories(user.id, installationId);
-      return resp.repositories;
+      const collected: Awaited<ReturnType<typeof proxy.repositories>>["repositories"] = [];
+      const perPage = 100;
+      for (let page = 1; page <= 20; page += 1) {
+        const resp = await proxy.repositories(user.id, installationId, page, perPage);
+        collected.push(...resp.repositories);
+        if (
+          resp.repositories.length < perPage ||
+          collected.length >= resp.total_count
+        ) {
+          break;
+        }
+      }
+      return collected;
     },
     async getRepository(target) {
       const user = auth.session.user;

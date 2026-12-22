@@ -224,6 +224,7 @@ export class TeffStore {
 
   // Hosted workspace & publication state
   hostedUser = $state<HostedUser | null>(null);
+  hostedAccountLabels = $state<Record<string, string>>({});
   hostedOffline = $state(false);
   hostedWorkspace = $state.raw<HostedWorkspaceBackend | null>(null);
   hostedWorkspaces = $state<WorkspaceRecord[]>([]);
@@ -276,6 +277,11 @@ export class TeffStore {
     this.isDemoMode = backend.mode === "demo";
     if (backend.mode === "hosted") {
       this.hostedUser = backend.getSession().user;
+      if (this.hostedUser) {
+        this.hostedAccountLabels = {
+          [this.hostedUser.actor]: this.hostedUser.login,
+        };
+      }
       this.hostedOffline = backend.offline;
       this.hostedPersistence = backend.persistence;
     }
@@ -353,6 +359,19 @@ export class TeffStore {
       return this.gitIdentity.name.trim();
     }
     return "local-user";
+  }
+
+  /** Resolves an immutable actor ID (e.g. `github:1224006`) to a human label (`@nilp0inter`). */
+  displayActor(actor: string | null | undefined): string {
+    if (!actor) return "";
+    if (this.hostedUser && actor === this.hostedUser.actor) {
+      return `@${this.hostedUser.login}`;
+    }
+    const cachedLogin = this.hostedAccountLabels[actor];
+    if (cachedLogin) {
+      return `@${cachedLogin}`;
+    }
+    return actor;
   }
 
   get currentRelativePath(): string | null {
@@ -505,10 +524,28 @@ export class TeffStore {
       const hb = this.backend;
       this.unlistenHostedSession = hb.onSessionChanged((session) => {
         this.hostedUser = session.user;
-        if (!session.user) {
+        if (session.user) {
+          this.hostedAccountLabels = {
+            ...this.hostedAccountLabels,
+            [session.user.actor]: session.user.login,
+          };
+        } else {
           this.stopHostedPolling();
         }
       });
+      void hb
+        .listKnownAccounts()
+        .then((accounts) => {
+          const next = { ...this.hostedAccountLabels };
+          for (const entry of accounts) {
+            next[entry.user.actor] = entry.user.login;
+          }
+          if (this.hostedUser) {
+            next[this.hostedUser.actor] = this.hostedUser.login;
+          }
+          this.hostedAccountLabels = next;
+        })
+        .catch(() => undefined);
       this.unlistenHostedStorage = hb.onStorageEvent((event) => {
         if (event.kind === "local_data_forgotten") {
           this.generation += 1;
@@ -1335,7 +1372,9 @@ export class TeffStore {
         await this.applyLoadedView(next, before.body !== next.body);
         if (this.editor && this.editor.getBody() !== next.body) this.saveState = "dirty";
         void this.refreshWorkspace();
-        if (this.repoPath.length > 0) {
+        if (this.hostedWorkspace) {
+          void this.refreshHostedStatus();
+        } else if (this.repoPath.length > 0) {
           void this.refreshGitStatusInternal(this.repoPath);
         }
         if (successToast) {
@@ -1714,7 +1753,9 @@ export class TeffStore {
       this.lastRecoveryReceipt = result.receipt;
       await this.applyLoadedView(result.document, true);
       void this.refreshWorkspace();
-      if (this.localBackend && this.repoPath.length > 0) {
+      if (this.hostedWorkspace) {
+        void this.refreshHostedStatus();
+      } else if (this.localBackend && this.repoPath.length > 0) {
         void this.refreshGitStatusInternal(this.repoPath);
       }
       this.pushToast("success", "Document recovery complete", 3200);

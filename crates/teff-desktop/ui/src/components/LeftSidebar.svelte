@@ -3,6 +3,7 @@
     AlertTriangle,
     ChevronDown,
     ChevronRight,
+    ChevronsUpDown,
     FilePlus,
     FileText,
     Folder,
@@ -195,6 +196,7 @@
       >
         <FolderOpen size={14} />
         <span>{store.workspace?.name ?? (store.isHosted ? "Open repository..." : "Open folder...")}</span>
+        <ChevronsUpDown size={12} />
       </button>
 
       <div class="files-actions">
@@ -521,9 +523,9 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    border: none;
+    border: 1px solid transparent;
     background: transparent;
-    padding: 3px 5px;
+    padding: 3px 6px;
     border-radius: var(--radius-sm);
     color: var(--text-secondary);
     font-size: 12px;
@@ -532,6 +534,7 @@
     letter-spacing: 0.04em;
     min-width: 0;
     overflow: hidden;
+    cursor: pointer;
   }
 
   .workspace-title span {
@@ -541,6 +544,7 @@
   }
 
   .workspace-title:hover {
+    border-color: var(--border-subtle);
     background: var(--bg-hover);
     color: var(--text-primary);
   }
