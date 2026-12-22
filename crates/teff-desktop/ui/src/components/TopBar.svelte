@@ -137,15 +137,15 @@
           {/if}
         </nav>
 
-        {#if store.view !== null}
-          <div class="save-pill" title="Auto-save status">
+        {#if store.view !== null || store.statusActivity.length > 0}
+          <div class="save-pill" role="status" aria-live="polite" title="Status">
             {#if store.suggestionError}
               <button type="button" class="btn btn-sm" onclick={() => void store.retrySuggestions()}>
                 Not saved. Retry
               </button>
-            {:else if store.busy}
+            {:else if store.statusActivity.length > 0}
               <Loader2 size={13} class="spin" />
-              <span>{store.busyLabel || "Working..."}</span>
+              <span>{store.statusActivity}</span>
             {:else if store.saveState === "saving"}
               <Loader2 size={13} class="spin" />
               <span>Saving</span>

@@ -10,6 +10,7 @@
     FolderOpen,
     FolderPlus,
     ListTree,
+    Loader2,
     Pencil,
     RefreshCw,
     ShieldAlert,
@@ -81,12 +82,18 @@
     return relativePath.split("/").length - 1;
   }
 
+  function isDirCollapsed(relativePath: string): boolean {
+    return store.isHosted
+      ? !store.isHostedDirExpanded(relativePath)
+      : collapsedDirs.has(relativePath);
+  }
+
   function isHiddenByCollapse(entry: WorkspaceFileEntry): boolean {
     const parts = entry.relative_path.split("/");
     let prefix = "";
     for (let index = 0; index < parts.length - 1; index += 1) {
       prefix = prefix.length === 0 ? parts[index]! : `${prefix}/${parts[index]!}`;
-      if (collapsedDirs.has(prefix)) return true;
+      if (isDirCollapsed(prefix)) return true;
     }
     return false;
   }
@@ -104,6 +111,10 @@
   });
 
   function toggleDir(relativePath: string): void {
+    if (store.isHosted) {
+      void store.toggleHostedDir(relativePath);
+      return;
+    }
     const next = new Set(collapsedDirs);
     if (next.has(relativePath)) next.delete(relativePath);
     else next.add(relativePath);
@@ -315,6 +326,10 @@
             Enter path manually
           </button>
         </div>
+      {:else if store.isHosted && store.hostedTreeLoading && visibleEntries.length === 0}
+        <div class="empty-rail" role="status" aria-live="polite">
+          <p class="loading-row"><Loader2 size={13} class="spin" /> Fetching repository files...</p>
+        </div>
       {:else if visibleEntries.length === 0}
         <div class="empty-rail">
           <p>No Markdown files found.</p>
@@ -364,18 +379,26 @@
                   />
                 </form>
               {:else if entry.is_dir}
+                {@const collapsed = isDirCollapsed(entry.relative_path)}
+                {@const loadingDir = store.isHosted && store.isHostedDirLoading(entry.relative_path)}
                 <button
                   type="button"
                   class="tree-row tree-dir"
                   style:padding-left={`${10 + depth * 14}px`}
+                  aria-expanded={!collapsed}
+                  aria-busy={loadingDir}
                   onclick={() => toggleDir(entry.relative_path)}
                 >
-                  {#if collapsedDirs.has(entry.relative_path)}
+                  {#if loadingDir}
+                    <Loader2 size={13} class="spin" />
+                    <FolderOpen size={14} class="dir-icon" />
+                  {:else if collapsed}
                     <ChevronRight size={13} />
+                    <Folder size={14} class="dir-icon" />
                   {:else}
                     <ChevronDown size={13} />
+                    <FolderOpen size={14} class="dir-icon" />
                   {/if}
-                  <Folder size={14} class="dir-icon" />
                   <span class="row-label">{entry.name}</span>
                 </button>
               {:else}
@@ -795,5 +818,11 @@
 
   .empty-rail p {
     margin: 0;
+  }
+
+  .empty-rail .loading-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 </style>

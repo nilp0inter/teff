@@ -15,6 +15,7 @@ import { createHostedPresentationPolicy, type HostedPresentationPolicy } from ".
 import type {
   HostedBranch,
   HostedRepository,
+  HostedTreeEntry,
   HostedUser,
   PersistenceStatus,
   PublicationRecord,
@@ -232,7 +233,30 @@ export class TeffStore {
   hostedPublications = $state<PublicationRecord[]>([]);
   hostedRemoteChanged = $state(false);
   hostedChangedPaths = $state<string[]>([]);
+  hostedExpandedDirs = $state<Set<string>>(new Set());
+  hostedLoadingDirs = $state<Set<string>>(new Set());
+  hostedTreeLoading = $state(false);
+  private hostedLoadedDirs = new Set<string>();
+  private hostedDirChildren = new Map<string, HostedTreeEntry[]>();
+  private hostedLocalDocs: string[] = [];
   hostedPersistence = $state<PersistenceStatus>({ supported: false, persisted: null, last_error: null });
+
+  statusActivity = $derived.by(() => {
+    if (this.busy) {
+      return this.busyLabel || "Working...";
+    }
+    if (this.workspaceLoading) {
+      return "Opening folder...";
+    }
+    if (this.hostedTreeLoading) {
+      return "Fetching files from GitHub...";
+    }
+    if (this.hostedLoadingDirs.size > 0) {
+      const dir = [...this.hostedLoadingDirs][0]!;
+      return `Loading ${dir}/...`;
+    }
+    return "";
+  });
   hostedStaleRecovery = $state<{ path: string; savedBody: string; localBody: string } | null>(null);
   hostedAccountModalOpen = $state(false);
   hostedRepoModalOpen = $state(false);
@@ -551,6 +575,7 @@ export class TeffStore {
           this.generation += 1;
           this.hostedWorkspace = null;
           this.hostedWorkspaces = [];
+          this.resetHostedTreeState();
           this.view = null;
           this.documentPath = "";
           this.workspace = null;
@@ -974,8 +999,9 @@ export class TeffStore {
     this.syncPopoverOpen = false;
     this.inspectorDrawerOpen = false;
     this.findBarOpen = false;
+    const name = trimmed.split(/[\\/]/).pop() || trimmed;
     this.busy = true;
-    this.busyLabel = "Opening...";
+    this.busyLabel = `Opening ${name}...`;
     try {
       const docs = this.documents;
       if (!docs) return false;
@@ -2059,11 +2085,12 @@ export class TeffStore {
     this.generation += 1;
     const bound = hb.bindWorkspace(ws);
     this.hostedWorkspace = bound;
+    this.resetHostedTreeState();
     this.repoPath = ws.repository_full_name;
     this.view = null;
     this.documentPath = "";
     this.hostedRemoteChanged = false;
-    await this.refreshHostedTree();
+    await this.refreshHostedTree(true);
     await this.refreshHostedStatus();
     this.startHostedPolling();
     const first = this.workspace?.entries.find((e) => !e.is_dir);
@@ -2073,25 +2100,97 @@ export class TeffStore {
     return true;
   }
 
-  async refreshHostedTree(): Promise<void> {
+  private resetHostedTreeState(): void {
+    this.hostedExpandedDirs = new Set();
+    this.hostedLoadingDirs = new Set();
+    this.hostedTreeLoading = false;
+    this.hostedLoadedDirs = new Set();
+    this.hostedDirChildren = new Map();
+    this.hostedLocalDocs = [];
+  }
+
+  isHostedDirExpanded(dirPath: string): boolean {
+    return this.hostedExpandedDirs.has(dirPath);
+  }
+
+  isHostedDirLoading(dirPath: string): boolean {
+    return this.hostedLoadingDirs.has(dirPath);
+  }
+
+  async toggleHostedDir(dirPath: string): Promise<void> {
+    if (this.hostedExpandedDirs.has(dirPath)) {
+      const next = new Set(this.hostedExpandedDirs);
+      next.delete(dirPath);
+      this.hostedExpandedDirs = next;
+      return;
+    }
+    const next = new Set(this.hostedExpandedDirs);
+    next.add(dirPath);
+    this.hostedExpandedDirs = next;
+    if (!this.hostedLoadedDirs.has(dirPath)) {
+      await this.loadHostedDir(dirPath);
+    }
+  }
+
+  private async loadHostedDir(dirPath: string): Promise<void> {
     const hw = this.hostedWorkspace;
-    if (!hw) return;
-    const localPaths = await hw.listLocalDocs();
-    const seen = new Map<string, {
-      path: string;
-      relative_path: string;
-      name: string;
-      is_dir: boolean;
-      open_discussions: number;
-      pending_suggestions: number;
-      has_desync: boolean;
-      valid: boolean;
-      ambiguous: boolean;
-      inspected: boolean;
-      modified_ms: number | null;
-    }>();
-    for (const p of localPaths) {
+    if (!hw || this.hostedOffline || !this.hostedUser || this.hostedLoadingDirs.has(dirPath)) {
+      return;
+    }
+    const wsId = hw.workspace.workspace_id;
+    const gen = this.generation;
+    const loading = new Set(this.hostedLoadingDirs);
+    loading.add(dirPath);
+    this.hostedLoadingDirs = loading;
+    try {
+      const entries = await hw.listTree(dirPath);
+      if (this.generation !== gen || this.hostedWorkspace?.workspace.workspace_id !== wsId) {
+        return;
+      }
+      this.hostedDirChildren.set(dirPath, entries);
+      this.hostedLoadedDirs.add(dirPath);
+      this.rebuildHostedWorkspaceEntries(hw);
+    } catch (error) {
+      if (this.generation === gen && this.hostedWorkspace?.workspace.workspace_id === wsId) {
+        const nextExpanded = new Set(this.hostedExpandedDirs);
+        nextExpanded.delete(dirPath);
+        this.hostedExpandedDirs = nextExpanded;
+        this.showError(error, "Could not list repository files");
+      }
+    } finally {
+      if (this.hostedLoadingDirs.has(dirPath)) {
+        const nextLoading = new Set(this.hostedLoadingDirs);
+        nextLoading.delete(dirPath);
+        this.hostedLoadingDirs = nextLoading;
+      }
+    }
+  }
+
+  private rebuildHostedWorkspaceEntries(hw: HostedWorkspaceBackend): void {
+    const makeDir = (path: string) => {
+      const parts = path.split("/");
+      return {
+        path,
+        relative_path: path,
+        name: parts[parts.length - 1] ?? path,
+        is_dir: true,
+        open_discussions: 0,
+        pending_suggestions: 0,
+        has_desync: false,
+        valid: true,
+        ambiguous: false,
+        inspected: false,
+        modified_ms: null,
+      };
+    };
+    const seen = new Map<string, ReturnType<typeof makeDir>>();
+    for (const p of this.hostedLocalDocs) {
       const parts = p.split("/");
+      let prefix = "";
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        prefix = prefix.length === 0 ? parts[i]! : `${prefix}/${parts[i]!}`;
+        if (!seen.has(prefix)) seen.set(prefix, makeDir(prefix));
+      }
       seen.set(p, {
         path: p,
         relative_path: p,
@@ -2106,50 +2205,112 @@ export class TeffStore {
         modified_ms: null,
       });
     }
-    if (!this.hostedOffline && this.hostedUser) {
-      try {
-        const entries = await hw.listTree("");
-        for (const entry of entries) {
-          if (entry.kind === "dir") {
-            seen.set(entry.path, {
-              path: entry.path,
-              relative_path: entry.path,
-              name: entry.name,
-              is_dir: true,
-              open_discussions: 0,
-              pending_suggestions: 0,
-              has_desync: false,
-              valid: true,
-              ambiguous: false,
-              inspected: false,
-              modified_ms: null,
-            });
-          } else if (entry.kind === "file" && /\.(md|markdown)$/i.test(entry.name) && !seen.has(entry.path)) {
-            seen.set(entry.path, {
-              path: entry.path,
-              relative_path: entry.path,
-              name: entry.name,
-              is_dir: false,
-              open_discussions: 0,
-              pending_suggestions: 0,
-              has_desync: false,
-              valid: true,
-              ambiguous: false,
-              inspected: false,
-              modified_ms: null,
-            });
-          }
+    for (const entries of this.hostedDirChildren.values()) {
+      for (const entry of entries) {
+        if (entry.kind === "dir") {
+          seen.set(entry.path, makeDir(entry.path));
+        } else if (
+          entry.kind === "file" &&
+          /\.(md|markdown)$/i.test(entry.name) &&
+          !seen.has(entry.path)
+        ) {
+          seen.set(entry.path, {
+            path: entry.path,
+            relative_path: entry.path,
+            name: entry.name,
+            is_dir: false,
+            open_discussions: 0,
+            pending_suggestions: 0,
+            has_desync: false,
+            valid: true,
+            ambiguous: false,
+            inspected: false,
+            modified_ms: null,
+          });
         }
-      } catch (error) {
-        this.showError(error, "Could not list repository files");
       }
     }
+    const comparePaths = (a: string, b: string): number => {
+      const pa = a.split("/");
+      const pb = b.split("/");
+      const len = Math.min(pa.length, pb.length);
+      for (let i = 0; i < len; i += 1) {
+        const cmp = pa[i]!.localeCompare(pb[i]!);
+        if (cmp !== 0) return cmp;
+      }
+      return pa.length - pb.length;
+    };
     this.workspace = {
       root: hw.workspace.repository_full_name,
       name: hw.workspace.name,
       repo_root: hw.workspace.repository_full_name,
-      entries: [...seen.values()].sort((a, b) => a.path.localeCompare(b.path)),
+      entries: [...seen.values()].sort((a, b) =>
+        comparePaths(a.relative_path, b.relative_path),
+      ),
     };
+  }
+
+  async refreshHostedTree(autoExpandLocalParents = false): Promise<void> {
+    const hw = this.hostedWorkspace;
+    if (!hw) return;
+    const wsId = hw.workspace.workspace_id;
+    const gen = this.generation;
+    const localPaths = await hw.listLocalDocs();
+    if (this.generation !== gen || this.hostedWorkspace?.workspace.workspace_id !== wsId) {
+      return;
+    }
+    this.hostedLocalDocs = localPaths;
+    if (autoExpandLocalParents) {
+      const nextExpanded = new Set(this.hostedExpandedDirs);
+      for (const p of localPaths) {
+        const parts = p.split("/");
+        let prefix = "";
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          prefix = prefix.length === 0 ? parts[i]! : `${prefix}/${parts[i]!}`;
+          nextExpanded.add(prefix);
+        }
+      }
+      this.hostedExpandedDirs = nextExpanded;
+    }
+    if (!this.hostedOffline && this.hostedUser) {
+      this.hostedTreeLoading = true;
+      const dirsToFetch = [
+        ...new Set(["", ...this.hostedLoadedDirs, ...this.hostedExpandedDirs]),
+      ];
+      try {
+        const settled = await Promise.allSettled(
+          dirsToFetch.map(async (dir) => [dir, await hw.listTree(dir)] as const),
+        );
+        if (this.generation !== gen || this.hostedWorkspace?.workspace.workspace_id !== wsId) {
+          return;
+        }
+        const nextChildren = new Map<string, HostedTreeEntry[]>();
+        let firstError: unknown = null;
+        for (let i = 0; i < settled.length; i += 1) {
+          const dir = dirsToFetch[i]!;
+          const result = settled[i]!;
+          if (result.status === "fulfilled") {
+            const [, entries] = result.value;
+            nextChildren.set(dir, entries);
+            if (dir !== "") this.hostedLoadedDirs.add(dir);
+          } else {
+            const err = toBackendError(result.reason);
+            if (dir === "" || err.code !== "not_found") {
+              if (firstError === null) firstError = result.reason;
+            }
+          }
+        }
+        this.hostedDirChildren = nextChildren;
+        if (firstError !== null) {
+          this.showError(firstError, "Could not list repository files");
+        }
+      } finally {
+        if (this.generation === gen && this.hostedWorkspace?.workspace.workspace_id === wsId) {
+          this.hostedTreeLoading = false;
+        }
+      }
+    }
+    this.rebuildHostedWorkspaceEntries(hw);
   }
 
   async refreshHostedStatus(): Promise<void> {
@@ -2360,6 +2521,7 @@ export class TeffStore {
       this.stopHostedPolling();
       this.hostedUser = null;
       this.hostedWorkspace = null;
+      this.resetHostedTreeState();
       this.view = null;
       this.documentPath = "";
       this.workspace = null;
@@ -2379,6 +2541,7 @@ export class TeffStore {
       this.stopHostedPolling();
       this.hostedUser = null;
       this.hostedWorkspace = null;
+      this.resetHostedTreeState();
       this.view = null;
       this.documentPath = "";
       this.workspace = null;
@@ -2398,6 +2561,7 @@ export class TeffStore {
     this.stopHostedPolling();
     this.hostedWorkspace = null;
     this.hostedWorkspaces = [];
+    this.resetHostedTreeState();
     this.view = null;
     this.documentPath = "";
     this.workspace = null;
