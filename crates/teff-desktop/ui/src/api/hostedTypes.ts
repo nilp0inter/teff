@@ -14,6 +14,7 @@ export interface HostedBootstrap {
   github_install_url: string;
   engine_url: string;
   engine_revision: string;
+  allow_direct_commits?: boolean;
 }
 
 export interface HostedUser {

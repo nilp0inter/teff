@@ -150,10 +150,31 @@ impl GitHubClient {
         client_secret: &str,
         access_token: &str,
     ) -> bool {
+        self.revoke_oauth_resource("grant", client_id, client_secret, access_token)
+            .await
+    }
+
+    pub async fn revoke_token(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        access_token: &str,
+    ) -> bool {
+        self.revoke_oauth_resource("token", client_id, client_secret, access_token)
+            .await
+    }
+
+    async fn revoke_oauth_resource(
+        &self,
+        resource: &str,
+        client_id: &str,
+        client_secret: &str,
+        access_token: &str,
+    ) -> bool {
         let Ok(_permit) = self.acquire() else {
             return false;
         };
-        let url = format!("{}/applications/{client_id}/grant", self.api_origin);
+        let url = format!("{}/applications/{client_id}/{resource}", self.api_origin);
         let result = self
             .http
             .delete(url)
@@ -364,8 +385,7 @@ pub enum GitHubOperation {
     CreateRef {
         repository_id: String,
         expected_parent_oid: String,
-        publication_id: Option<String>,
-        ref_name: Option<String>,
+        publication_id: String,
     },
     CreateCommit {
         repository_id: String,
@@ -431,7 +451,14 @@ pub async fn proxy(
 ) -> Result<Response, ApiError> {
     let auth = require_protected_session(&headers, &state.config, true)?;
     let op: GitHubOperation = read_json_limited(body, MAX_PROXY_BYTES).await?;
-    let result = dispatch(&state.github, &auth.access_token, &auth.user_id, op).await?;
+    let result = dispatch(
+        &state.github,
+        &auth.access_token,
+        &auth.user_id,
+        state.config.allow_direct_commits,
+        op,
+    )
+    .await?;
     let mut response = (StatusCode::OK, Json(result)).into_response();
     response
         .headers_mut()
@@ -443,6 +470,7 @@ async fn dispatch(
     gh: &GitHubClient,
     token: &str,
     user_id: &str,
+    allow_direct_commits: bool,
     op: GitHubOperation,
 ) -> Result<serde_json::Value, ApiError> {
     match op {
@@ -834,22 +862,12 @@ async fn dispatch(
             repository_id,
             expected_parent_oid,
             publication_id,
-            ref_name,
         } => {
             validate_oid(&expected_parent_oid)?;
+            validate_publication_id(&publication_id)?;
             let meta = resolve_repo_by_id(gh, token, &repository_id).await?;
             ensure_writable(&meta)?;
-            let target_ref = if let Some(pub_id) = publication_id {
-                validate_publication_id(&pub_id)?;
-                format!("refs/heads/teff/{user_id}/{pub_id}")
-            } else if let Some(name) = ref_name {
-                validate_ref_name(&name)?;
-                qualify_head_ref(&name)
-            } else {
-                return Err(ApiError::invalid_input(
-                    "create_ref requires publication_id or ref_name",
-                ));
-            };
+            let target_ref = format!("refs/heads/teff/{user_id}/{publication_id}");
             let data = gh
                 .graphql(
                     token,
@@ -912,7 +930,15 @@ async fn dispatch(
 
             let meta = resolve_repo_by_id(gh, token, &repository_id).await?;
             ensure_writable(&meta)?;
-            verify_ref_belongs_to_repo(gh, token, &ref_id, &meta.repository_id).await?;
+            verify_ref_belongs_to_repo(
+                gh,
+                token,
+                &ref_id,
+                &meta.repository_id,
+                user_id,
+                allow_direct_commits,
+            )
+            .await?;
 
             let mut seen = BTreeSet::new();
             let mut total_bytes = 0usize;
@@ -1049,6 +1075,15 @@ async fn dispatch(
         } => {
             validate_ref_name(&base_ref_name)?;
             validate_ref_name(&head_ref_name)?;
+            let head_short = head_ref_name
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&head_ref_name);
+            let allowed_prefix = format!("teff/{user_id}/");
+            if !head_short.starts_with(&allowed_prefix) {
+                return Err(ApiError::access_denied(format!(
+                    "pull request head branch must be under {allowed_prefix}"
+                )));
+            }
             if title.trim().is_empty() {
                 return Err(ApiError::invalid_input("pull request title is required"));
             }
@@ -1245,6 +1280,8 @@ async fn verify_ref_belongs_to_repo(
     token: &str,
     ref_id: &str,
     expected_repo_id: &str,
+    user_id: &str,
+    allow_direct_commits: bool,
 ) -> Result<(), ApiError> {
     let data = gh
         .graphql(
@@ -1274,6 +1311,17 @@ async fn verify_ref_belongs_to_repo(
         return Err(ApiError::access_denied(
             "target ref does not belong to the specified repository",
         ));
+    }
+    let prefix = node.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+    let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if prefix != "refs/heads/" {
+        return Err(ApiError::access_denied("target ref must be a branch"));
+    }
+    let allowed_prefix = format!("teff/{user_id}/");
+    if !allow_direct_commits && !name.starts_with(&allowed_prefix) {
+        return Err(ApiError::access_denied(format!(
+            "direct commits outside refs/heads/{allowed_prefix} are disabled; publish via pull request instead"
+        )));
     }
     Ok(())
 }

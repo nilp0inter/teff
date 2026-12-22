@@ -56,6 +56,7 @@ async fn security_headers_cache_policy_and_routing_isolation() {
     let boot_json = response_json(boot).await;
     assert_eq!(boot_json["mode"], "hosted");
     assert_eq!(boot_json["engine_revision"], ENGINE_REV);
+    assert_eq!(boot_json["allow_direct_commits"], false);
 
     // WASM served as application/wasm with immutable cache.
     let wasm = app

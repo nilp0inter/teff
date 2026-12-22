@@ -12,6 +12,12 @@
   let prBody = $state("");
 
   const ws = $derived(store.hostedWorkspace?.workspace ?? null);
+  const allowDirectCommits = $derived(
+    store.hostedBackend?.bootstrap.allow_direct_commits === true,
+  );
+  const effectiveStrategy = $derived<"pr" | "direct">(
+    allowDirectCommits ? strategy : "pr",
+  );
   const headlineValid = $derived(
     headline.trim().length > 0 && !headline.includes("\n") && !headline.includes("\r"),
   );
@@ -21,11 +27,12 @@
 
   async function submit(): Promise<void> {
     if (!headlineValid) return;
+    const chosen = effectiveStrategy;
     const ok = await store.publishHostedWorkspace({
-      strategy,
+      strategy: chosen,
       headline: headline.trim(),
       body,
-      ...(strategy === "pr"
+      ...(chosen === "pr"
         ? { pr_title: prTitle.trim() || headline.trim(), pr_body: prBody || body }
         : {}),
     });
@@ -96,17 +103,19 @@
           {/if}
         </section>
 
-        <fieldset class="strategy">
-          <legend>Publication Strategy</legend>
-          <label>
-            <input type="radio" bind:group={strategy} value="pr" />
-            <span>Pull request (default)</span>
-          </label>
-          <label>
-            <input type="radio" bind:group={strategy} value="direct" />
-            <span>Direct commit to <code>{ws.ref_name}</code></span>
-          </label>
-        </fieldset>
+        {#if allowDirectCommits}
+          <fieldset class="strategy">
+            <legend>Publication Strategy</legend>
+            <label>
+              <input type="radio" bind:group={strategy} value="pr" />
+              <span>Pull request (default)</span>
+            </label>
+            <label>
+              <input type="radio" bind:group={strategy} value="direct" />
+              <span>Direct commit to <code>{ws.ref_name}</code></span>
+            </label>
+          </fieldset>
+        {/if}
 
         <label class="field">
           <span>Commit headline (single line, required)</span>
@@ -118,7 +127,7 @@
           <textarea rows="2" bind:value={body}></textarea>
         </label>
 
-        {#if strategy === "pr" && !ws.pull_request}
+        {#if effectiveStrategy === "pr" && !ws.pull_request}
           <label class="field">
             <span>PR title (defaults to headline)</span>
             <input type="text" bind:value={prTitle} placeholder={headline || "PR title"} />

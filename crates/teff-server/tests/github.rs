@@ -261,7 +261,7 @@ async fn publication_checks_permissions_corrupt_metadata_and_derives_branch_user
         serde_json::json!({
             "op": "create_commit",
             "repository_id": "R_1",
-            "ref_id": "REF_main",
+            "ref_id": "REF_teff",
             "expected_head_oid": OID,
             "headline": "Update doc",
             "additions": [{ "path": "README.md", "contents_base64": pad_b64(&corrupt) }],
@@ -272,8 +272,8 @@ async fn publication_checks_permissions_corrupt_metadata_and_derives_branch_user
     assert_eq!(bad_doc.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(stub.state.lock().unwrap().commit_called, 0);
 
-    // Valid Markdown passes and calls createCommitOnBranch with node IDs.
-    let ok_commit = call_gh(
+    // S2-A: direct commits outside refs/heads/teff/<user_id>/ are blocked by default.
+    let direct_blocked = call_gh(
         &app,
         &cookie,
         &csrf,
@@ -283,6 +283,26 @@ async fn publication_checks_permissions_corrupt_metadata_and_derives_branch_user
             "repository_id": "R_1",
             "ref_id": "REF_main",
             "expected_head_oid": OID,
+            "headline": "Direct to main",
+            "additions": [{ "path": "README.md", "contents_base64": pad_b64(b"# Updated\n") }],
+            "deletions": []
+        }),
+    )
+    .await;
+    assert_eq!(direct_blocked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(stub.state.lock().unwrap().commit_called, 0);
+
+    // Valid Markdown on user's teff branch passes and calls createCommitOnBranch.
+    let ok_commit = call_gh(
+        &app,
+        &cookie,
+        &csrf,
+        &uid,
+        serde_json::json!({
+            "op": "create_commit",
+            "repository_id": "R_1",
+            "ref_id": "REF_teff",
+            "expected_head_oid": OID,
             "headline": "Update README",
             "additions": [{ "path": "README.md", "contents_base64": pad_b64(b"# Updated\n") }],
             "deletions": []
@@ -291,6 +311,22 @@ async fn publication_checks_permissions_corrupt_metadata_and_derives_branch_user
     .await;
     assert_eq!(ok_commit.status(), StatusCode::OK);
     assert_eq!(stub.state.lock().unwrap().commit_called, 1);
+
+    // S2-A: create_ref rejects arbitrary ref_name without publication_id.
+    let bad_ref = call_gh(
+        &app,
+        &cookie,
+        &csrf,
+        &uid,
+        serde_json::json!({
+            "op": "create_ref",
+            "repository_id": "R_1",
+            "expected_parent_oid": OID,
+            "ref_name": "main"
+        }),
+    )
+    .await;
+    assert_eq!(bad_ref.status(), StatusCode::BAD_REQUEST);
 
     // create_ref with publication_id derives teff/<sealed_user_id>/<pub_id>.
     let ref_resp = call_gh(
@@ -311,4 +347,88 @@ async fn publication_checks_permissions_corrupt_metadata_and_derives_branch_user
         response_json(ref_resp).await["name"],
         "refs/heads/teff/4242/pub-123"
     );
+
+    // S2-A: create_pull_request rejects head refs outside teff/<user_id>/.
+    let bad_pr = call_gh(
+        &app,
+        &cookie,
+        &csrf,
+        &uid,
+        serde_json::json!({
+            "op": "create_pull_request",
+            "repository_id": "R_1",
+            "base_ref_name": "main",
+            "head_ref_name": "other-branch",
+            "title": "Nope"
+        }),
+    )
+    .await;
+    assert_eq!(bad_pr.status(), StatusCode::FORBIDDEN);
+
+    let ok_pr = call_gh(
+        &app,
+        &cookie,
+        &csrf,
+        &uid,
+        serde_json::json!({
+            "op": "create_pull_request",
+            "repository_id": "R_1",
+            "base_ref_name": "main",
+            "head_ref_name": "teff/4242/pub-123",
+            "title": "Update README"
+        }),
+    )
+    .await;
+    assert_eq!(ok_pr.status(), StatusCode::OK);
+
+    // S2-A opt-in: TEFF_ALLOW_DIRECT_COMMITS=true allows commits on main, never tags.
+    let mut cfg = teff_server::config::Config::for_testing(
+        TEST_ORIGIN,
+        assets.path().to_path_buf(),
+        TEST_CLIENT_ID,
+        common::TEST_APP_SLUG,
+        common::TEST_SECRET,
+        TEST_KEY,
+        &stub.origin,
+        &stub.origin,
+        8,
+        common::TestClock::new(1_700_000_000),
+    )
+    .unwrap();
+    cfg.allow_direct_commits = true;
+    let direct_app = teff_server::build_router(teff_server::AppState::new(cfg).unwrap());
+    let direct_ok = call_gh(
+        &direct_app,
+        &cookie,
+        &csrf,
+        &uid,
+        serde_json::json!({
+            "op": "create_commit",
+            "repository_id": "R_1",
+            "ref_id": "REF_main",
+            "expected_head_oid": OID,
+            "headline": "Direct allowed",
+            "additions": [{ "path": "README.md", "contents_base64": pad_b64(b"# Direct\n") }],
+            "deletions": []
+        }),
+    )
+    .await;
+    assert_eq!(direct_ok.status(), StatusCode::OK);
+    let tag_blocked = call_gh(
+        &direct_app,
+        &cookie,
+        &csrf,
+        &uid,
+        serde_json::json!({
+            "op": "create_commit",
+            "repository_id": "R_1",
+            "ref_id": "REF_tag",
+            "expected_head_oid": OID,
+            "headline": "Tag blocked",
+            "additions": [{ "path": "README.md", "contents_base64": pad_b64(b"# Tag\n") }],
+            "deletions": []
+        }),
+    )
+    .await;
+    assert_eq!(tag_blocked.status(), StatusCode::FORBIDDEN);
 }

@@ -50,6 +50,7 @@ pub struct Config {
     pub public_url: String,
     pub is_https: bool,
     pub enable_hsts: bool,
+    pub allow_direct_commits: bool,
     pub listen_addr: SocketAddr,
     pub assets_dir: PathBuf,
     pub engine_manifest: EngineManifest,
@@ -71,6 +72,7 @@ impl fmt::Debug for Config {
             .field("public_url", &self.public_url)
             .field("is_https", &self.is_https)
             .field("enable_hsts", &self.enable_hsts)
+            .field("allow_direct_commits", &self.allow_direct_commits)
             .field("listen_addr", &self.listen_addr)
             .field("assets_dir", &self.assets_dir)
             .field("github_client_id", &self.github_client_id)
@@ -138,6 +140,8 @@ impl Config {
 
         let disable_hsts = parse_optional_bool_env("TEFF_DISABLE_HSTS")?.unwrap_or(false);
         let enable_hsts = is_https && !disable_hsts;
+        let allow_direct_commits =
+            parse_optional_bool_env("TEFF_ALLOW_DIRECT_COMMITS")?.unwrap_or(false);
 
         let instance_id = derive_instance_id(&public_url, &github_client_id);
         let github_install_url =
@@ -147,6 +151,7 @@ impl Config {
             public_url,
             is_https,
             enable_hsts,
+            allow_direct_commits,
             listen_addr,
             assets_dir,
             engine_manifest,
@@ -203,6 +208,7 @@ impl Config {
             public_url: canonical,
             is_https,
             enable_hsts: is_https,
+            allow_direct_commits: false,
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             assets_dir,
             engine_manifest,

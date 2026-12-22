@@ -259,6 +259,8 @@ async fn refresh_preserves_csrf_and_session_expiry_logout_and_disconnect() {
     )
     .await;
     let orig_session_exp = before_json["session_expires_at"].as_i64().unwrap();
+    // S1-B: absolute session TTL shortened to 24 hours.
+    assert_eq!(orig_session_exp, 1_700_000_000 + 24 * 60 * 60);
 
     // Advance 2 hours and refresh.
     clock.advance(7200);
@@ -335,6 +337,7 @@ async fn refresh_preserves_csrf_and_session_expiry_logout_and_disconnect() {
 
     // Logout clears corrupt cookie without claiming GitHub revocation.
     let logout_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -350,6 +353,64 @@ async fn refresh_preserves_csrf_and_session_expiry_logout_and_disconnect() {
     assert_eq!(logout_resp.status(), StatusCode::OK);
     let logout_json = response_json(logout_resp).await;
     assert_eq!(logout_json["github_revoked"], false);
+    assert_eq!(logout_json["access_token_revoked"], false);
+    assert_eq!(stub.state.lock().unwrap().revoke_token_calls, 0);
+
+    // Logout with valid session calls DELETE /applications/{client_id}/token best-effort.
+    let ok_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/logout")
+                .header("origin", TEST_ORIGIN)
+                .header("x-teff-client", "browser")
+                .header("x-csrf-token", &csrf)
+                .header("x-teff-expected-user", &user_id)
+                .header(COOKIE, &new_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_logout.status(), StatusCode::OK);
+    let ok_logout_clears = extract_set_cookies(&ok_logout);
+    assert!(
+        ok_logout_clears
+            .iter()
+            .any(|c| c.starts_with("__Host-teff_auth=;"))
+    );
+    let ok_logout_json = response_json(ok_logout).await;
+    assert_eq!(ok_logout_json["github_revoked"], false);
+    assert_eq!(ok_logout_json["access_token_revoked"], true);
+    assert_eq!(stub.state.lock().unwrap().revoke_token_calls, 1);
+
+    // Even if upstream token revocation fails, logout still clears cookies.
+    stub.state.lock().unwrap().revoke_token_status = Some(StatusCode::BAD_GATEWAY);
+    let degraded_logout = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/logout")
+                .header("origin", TEST_ORIGIN)
+                .header("x-teff-client", "browser")
+                .header("x-csrf-token", &csrf)
+                .header("x-teff-expected-user", &user_id)
+                .header(COOKIE, &new_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(degraded_logout.status(), StatusCode::OK);
+    assert!(
+        extract_set_cookies(&degraded_logout)
+            .iter()
+            .any(|c| c.starts_with("__Host-teff_auth=;"))
+    );
+    let degraded_json = response_json(degraded_logout).await;
+    assert_eq!(degraded_json["access_token_revoked"], false);
+    assert_eq!(stub.state.lock().unwrap().revoke_token_calls, 2);
 }
 
 #[tokio::test]

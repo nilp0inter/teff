@@ -96,6 +96,8 @@ pub struct StubGitHub {
 pub struct StubState {
     pub token_calls: usize,
     pub revoke_status: Option<StatusCode>,
+    pub revoke_token_calls: usize,
+    pub revoke_token_status: Option<StatusCode>,
     pub refresh_error: bool,
     pub viewer_permission: String,
     pub archived: bool,
@@ -143,6 +145,7 @@ pub async fn start_stub_github() -> StubGitHub {
         .route("/login/oauth/access_token", post(stub_token))
         .route("/user", get(stub_user))
         .route("/applications/{client_id}/grant", delete(stub_revoke))
+        .route("/applications/{client_id}/token", delete(stub_revoke_token))
         .route("/repos/{owner}/{repo}/git/commits/{oid}", get(stub_commit))
         .route("/repos/{owner}/{repo}/git/trees/{oid}", get(stub_tree))
         .route("/repos/{owner}/{repo}/git/blobs/{oid}", get(stub_blob))
@@ -204,6 +207,13 @@ async fn stub_revoke(State(st): State<Arc<Mutex<StubState>>>) -> Response {
         .unwrap()
         .revoke_status
         .unwrap_or(StatusCode::NO_CONTENT);
+    status.into_response()
+}
+
+async fn stub_revoke_token(State(st): State<Arc<Mutex<StubState>>>) -> Response {
+    let mut g = st.lock().unwrap();
+    g.revoke_token_calls += 1;
+    let status = g.revoke_token_status.unwrap_or(StatusCode::NO_CONTENT);
     status.into_response()
 }
 
@@ -333,9 +343,21 @@ async fn stub_graphql(
         }))
         .into_response();
     }
-    if q.contains("repository { id }") {
+    if q.contains("createPullRequest") {
         return Json(serde_json::json!({
-            "data": { "node": { "id": "REF_main", "prefix": "refs/heads/", "name": "main", "repository": { "id": "R_1" } } }
+            "data": { "createPullRequest": { "pullRequest": { "id": "PR_1", "number": 7, "url": "https://github.com/acme/docs/pull/7", "state": "OPEN" } } }
+        }))
+        .into_response();
+    }
+    if q.contains("repository { id }") {
+        let ref_id = vars["id"].as_str().unwrap_or("");
+        let (name, prefix) = match ref_id {
+            "REF_teff" => ("teff/4242/pub-123", "refs/heads/"),
+            "REF_tag" => ("v1.0.0", "refs/tags/"),
+            _ => ("main", "refs/heads/"),
+        };
+        return Json(serde_json::json!({
+            "data": { "node": { "id": ref_id, "prefix": prefix, "name": name, "repository": { "id": "R_1" } } }
         }))
         .into_response();
     }

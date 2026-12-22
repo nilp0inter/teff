@@ -32,6 +32,7 @@ pub struct BootstrapResponse {
     pub github_install_url: String,
     pub engine_url: String,
     pub engine_revision: String,
+    pub allow_direct_commits: bool,
 }
 
 #[derive(Serialize)]
@@ -193,6 +194,7 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
         github_install_url: state.config.github_install_url.clone(),
         engine_url: state.config.engine_manifest.engine_url.clone(),
         engine_revision: state.config.engine_manifest.engine_revision.clone(),
+        allow_direct_commits: state.config.allow_direct_commits,
     })
 }
 
@@ -458,8 +460,10 @@ pub async fn logout(
         .await
         .map_err(|_| ApiError::payload_too_large("request body exceeds 4096 bytes"))?;
 
-    // If a valid unexpired session exists, enforce CSRF and expected-user guards.
+    // If a valid unexpired session exists, enforce CSRF and expected-user guards,
+    // and best-effort revoke the current access token on GitHub.
     let now = state.config.clock.now_secs();
+    let mut access_token_revoked = false;
     if let Some(auth) = read_auth_cookie(&headers, &state.config)
         && auth.session_expires_at > now
     {
@@ -479,11 +483,20 @@ pub async fn logout(
         if !constant_time_eq(csrf, &auth.csrf_token) {
             return Err(ApiError::access_denied("invalid CSRF token"));
         }
+        access_token_revoked = state
+            .github
+            .revoke_token(
+                &state.config.github_client_id,
+                &state.config.github_client_secret,
+                &auth.access_token,
+            )
+            .await;
     }
 
     let mut response = no_store_json(&serde_json::json!({
         "signed_out": true,
-        "github_revoked": false
+        "github_revoked": false,
+        "access_token_revoked": access_token_revoked
     }));
     response.headers_mut().append(
         SET_COOKIE,

@@ -13,7 +13,7 @@ use crate::error::ApiError;
 pub const MAX_COOKIE_VALUE_BYTES: usize = 3800;
 pub const COOKIE_VERSION: u8 = 1;
 pub const NONCE_LEN: usize = 24;
-pub const SESSION_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
+pub const SESSION_LIFETIME_SECS: i64 = 24 * 60 * 60;
 pub const OAUTH_LIFETIME_SECS: i64 = 10 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
