@@ -320,8 +320,6 @@ export function createHostedBackend(options: CreateHostedBackendOptions): Hosted
         return result;
       },
 
-      exportBundle: () => storage.exportWorkspace(currentWs.workspace_id),
-
       async downloadRawMarkdown(path) {
         const loaded = await readOrFetchBytes(path);
         const filename = path.split("/").pop() || "document.md";
@@ -499,12 +497,9 @@ export function createHostedBackend(options: CreateHostedBackendOptions): Hosted
         base_head_oid: branch.head_oid,
         base_tree_oid: branch.tree_oid,
         pull_request: null,
-        imported_from_other_owner: false,
       });
     },
     bindWorkspace,
-    importWorkspaceBundle: (bundle, userId) =>
-      storage.importWorkspace(bundle, bootstrap.instance_id, userId),
     async forgetLocalData(userId) {
       const nextGen = await storage.forgetLocalData(bootstrap.instance_id, userId);
       engine.advanceGeneration();

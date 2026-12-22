@@ -194,7 +194,6 @@ export interface WorkspaceRecord {
   draft_revision: number;
   busy_publication_id: string | null;
   pull_request: WorkspacePrInfo | null;
-  imported_from_other_owner: boolean;
   created_at: number;
   updated_at: number;
 }
@@ -297,17 +296,6 @@ export interface PublicationRecord {
 export interface ReconciliationChoices {
   semantic: Record<string, SemanticConflictPlan>;
   whole_file: Record<string, WholeFileChoice>;
-}
-
-export interface WorkspaceExportBundle {
-  schema_version: 1;
-  exported_at: number;
-  workspace: WorkspaceRecord;
-  snapshots_base64: Record<string, string>;
-  documents: DocumentRecord[];
-  journals: JournalRecord[];
-  reconciliation: ReconciliationRecord | null;
-  publications: PublicationRecord[];
 }
 
 export interface PersistenceStatus {

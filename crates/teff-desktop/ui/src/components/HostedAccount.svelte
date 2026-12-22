@@ -96,18 +96,15 @@
           <h3>Browser Storage</h3>
           <p class="hint">
             {#if !store.hostedPersistence.supported}
-              <ShieldAlert size={13} /> Browser does not expose persistent-storage status. Eviction is possible; export drafts regularly.
+              <ShieldAlert size={13} /> Browser does not expose persistent-storage status. Eviction is possible.
             {:else if store.hostedPersistence.persisted}
-              Persistent storage granted. Export backups for device loss or manual clearing protection.
+              Persistent storage granted.
             {:else}
-              <ShieldAlert size={13} /> Best-effort storage (eviction risk). Export drafts regularly.
+              <ShieldAlert size={13} /> Best-effort storage (eviction risk).
             {/if}
           </p>
           {#if store.hostedWorkspace}
             <div class="actions">
-              <button type="button" class="btn" onclick={() => void store.exportHostedWorkspace()}>
-                <Download size={14} /> Export active workspace
-              </button>
               <button type="button" class="btn" disabled={!store.documentPath} onclick={() => void store.downloadRawCurrentDocument()}>
                 <Download size={14} /> Download raw Markdown
               </button>

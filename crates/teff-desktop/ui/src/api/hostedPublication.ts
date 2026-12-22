@@ -445,12 +445,6 @@ export async function publishWorkspace(
   workspace: WorkspaceRecord,
   options: PublishOptions,
 ): Promise<{ publication: PublicationRecord; workspace: WorkspaceRecord }> {
-  if (workspace.imported_from_other_owner) {
-    throw new BackendError(
-      "access_denied",
-      "imported workspace belongs to another owner; verify repository permissions before publishing",
-    );
-  }
   if (
     !options.headline ||
     options.headline.includes("\n") ||

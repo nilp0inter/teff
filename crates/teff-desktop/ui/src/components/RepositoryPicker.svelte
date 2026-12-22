@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { X, Upload, GitBranch, FolderGit2, Search } from "@lucide/svelte";
-  import type { HostedBranch, HostedRepository, WorkspaceExportBundle } from "../api/hostedTypes";
+  import { X, GitBranch, FolderGit2, Search } from "@lucide/svelte";
+  import type { HostedBranch, HostedRepository } from "../api/hostedTypes";
   import type { TeffStore } from "../state/appStore.svelte";
   import { focusDialog, focusOnMount } from "../ui/actions";
 
@@ -96,22 +96,6 @@
     }
   }
 
-  async function handleImport(event: Event): Promise<void> {
-    const input = event.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    if (!file) return;
-    try {
-      const parsed = JSON.parse(await file.text()) as WorkspaceExportBundle;
-      if (await store.importHostedWorkspace(parsed)) {
-        store.hostedRepoModalOpen = false;
-      }
-    } catch (err) {
-      error = err instanceof Error ? err.message : "Invalid export bundle";
-    } finally {
-      input.value = "";
-    }
-  }
-
   $effect(() => {
     if (store.hostedRepoModalOpen && !loadedOnce && !store.hostedOffline && store.hostedUser) {
       void loadInstalledRepos();
@@ -150,7 +134,6 @@
                       <small>
                         <GitBranch size={11} /> {ws.ref_name}
                         · rev {ws.draft_revision}
-                        {#if ws.imported_from_other_owner} · imported copy{/if}
                         {#if ws.busy_publication_id} · publication pending{/if}
                       </small>
                     </span>
@@ -164,7 +147,7 @@
         <section>
           <h3>New Draft from GitHub</h3>
           {#if store.hostedOffline}
-            <p class="hint">Offline mode: open an existing local draft or import a bundle.</p>
+            <p class="hint">Offline mode: open an existing local draft.</p>
           {:else if !store.hostedUser}
             <p class="hint">Sign in with GitHub to browse installed repositories.</p>
           {:else if loading && repos.length === 0}
@@ -246,14 +229,6 @@
           {/if}
         </section>
 
-        <section>
-          <h3>Import Local Export</h3>
-          <label class="btn import-btn">
-            <Upload size={14} /> Import workspace JSON
-            <input type="file" accept="application/json,.json" hidden onchange={(e) => void handleImport(e)} />
-          </label>
-        </section>
-
         {#if error}
           <p class="error">{error}</p>
         {/if}
@@ -278,7 +253,6 @@
   .row-btn small { display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); margin-left: 6px; font-size: 11.5px; }
   .branch-box { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-canvas); }
   .branch-box label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
-  .import-btn { display: inline-flex; align-items: center; gap: 6px; width: fit-content; cursor: pointer; }
   .hint { margin: 0; font-size: 12.5px; color: var(--text-muted); }
   .warn { margin: 0; font-size: 12.5px; color: var(--warn); }
   .error { margin: 0; font-size: 12.5px; color: var(--danger); }

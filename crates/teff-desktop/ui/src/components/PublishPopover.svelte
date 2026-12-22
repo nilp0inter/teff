@@ -56,12 +56,6 @@
           {/if}
         </div>
 
-        {#if ws.imported_from_other_owner}
-          <div class="notice warn">
-            <AlertTriangle size={14} /> Imported copy from another owner. Verify repository ownership before publishing.
-          </div>
-        {/if}
-
         {#if store.hostedRemoteChanged}
           <div class="notice warn">
             <AlertTriangle size={14} /> Upstream branch changed.

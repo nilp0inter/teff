@@ -18,7 +18,6 @@
 //   responses cannot recreate deleted records.
 
 import { BackendError } from "./backend";
-import { base64ToBytes, bytesToBase64 } from "./githubProxy";
 import type {
   AccountMetadataRecord,
   DocumentRecord,
@@ -28,7 +27,6 @@ import type {
   PublicationRecord,
   ReconciliationRecord,
   SnapshotRecord,
-  WorkspaceExportBundle,
   WorkspaceRecord,
   WorkspaceScope,
 } from "./hostedTypes";
@@ -49,7 +47,6 @@ export const STORES = {
 } as const;
 
 export const MAX_MARKDOWN_BYTES = 2 * 1024 * 1024;
-export const MAX_EXPORT_TOTAL_BYTES = 50 * 1024 * 1024;
 
 export interface BrowserStorageEvent {
   kind: "workspace_changed" | "local_data_forgotten" | "publication_changed";
@@ -279,12 +276,6 @@ export interface BrowserStorage {
     }[];
     expected_data_generation: number;
   }): Promise<WorkspaceRecord>;
-  exportWorkspace(workspaceId: string): Promise<WorkspaceExportBundle>;
-  importWorkspace(
-    bundle: WorkspaceExportBundle,
-    currentInstanceId: string,
-    currentUserId: string,
-  ): Promise<WorkspaceRecord>;
   forgetLocalData(instanceId: string, userId: string): Promise<number>;
   onEvent(handler: (event: BrowserStorageEvent) => void): () => void;
   close(): void;
@@ -959,185 +950,6 @@ export async function openIndexedDbStorage(): Promise<BrowserStorage> {
         });
         return nextWs;
       });
-    },
-
-    async exportWorkspace(workspaceId) {
-      const tx = openTransaction(
-        db,
-        [
-          STORES.workspaces,
-          STORES.documents,
-          STORES.journals,
-          STORES.reconciliations,
-          STORES.publications,
-          STORES.snapshots,
-        ],
-        "readonly",
-      );
-      const workspace = (await reqToPromise(
-        tx.objectStore(STORES.workspaces).get(workspaceId),
-      )) as WorkspaceRecord | undefined;
-      if (!workspace) {
-        throw new BackendError("not_found", "workspace not found");
-      }
-      const documents = (await reqToPromise(
-        tx.objectStore(STORES.documents).index("workspace_id").getAll(workspaceId),
-      )) as DocumentRecord[];
-      const journals = (await reqToPromise(
-        tx.objectStore(STORES.journals).index("workspace_id").getAll(workspaceId),
-      )) as JournalRecord[];
-      const reconciliation =
-        ((await reqToPromise(
-          tx.objectStore(STORES.reconciliations).get(workspaceId),
-        )) as ReconciliationRecord | undefined) ?? null;
-      const publications = (await reqToPromise(
-        tx.objectStore(STORES.publications).index("workspace_id").getAll(workspaceId),
-      )) as PublicationRecord[];
-
-      const needed = new Set<string>();
-      for (const doc of documents) {
-        if (doc.base_snapshot_id) needed.add(doc.base_snapshot_id);
-        if (doc.current_snapshot_id) needed.add(doc.current_snapshot_id);
-      }
-      for (const j of journals) {
-        if (j.acknowledged_snapshot_id) needed.add(j.acknowledged_snapshot_id);
-      }
-      if (reconciliation) {
-        for (const id of Object.values(reconciliation.clean_snapshot_ids)) {
-          if (id) needed.add(id);
-        }
-        for (const c of reconciliation.conflicts) {
-          if (c.base_snapshot_id) needed.add(c.base_snapshot_id);
-          if (c.ours_snapshot_id) needed.add(c.ours_snapshot_id);
-          if (c.theirs_snapshot_id) needed.add(c.theirs_snapshot_id);
-        }
-      }
-      for (const p of publications) {
-        for (const ch of p.changes) {
-          if (ch.snapshot_id) needed.add(ch.snapshot_id);
-        }
-      }
-
-      const snapshotsBase64: Record<string, string> = {};
-      for (const id of needed) {
-        const snap = (await reqToPromise(
-          tx.objectStore(STORES.snapshots).get(id),
-        )) as SnapshotRecord | undefined;
-        if (snap) {
-          snapshotsBase64[id] = bytesToBase64(snap.bytes);
-        }
-      }
-
-      return {
-        schema_version: 1,
-        exported_at: Date.now(),
-        workspace,
-        snapshots_base64: snapshotsBase64,
-        documents,
-        journals,
-        reconciliation,
-        publications,
-      };
-    },
-
-    async importWorkspace(bundle, currentInstanceId, currentUserId) {
-      if (!bundle || bundle.schema_version !== 1 || !bundle.workspace) {
-        throw new BackendError("invalid_import", "unsupported or malformed export bundle");
-      }
-      const snapshots: SnapshotRecord[] = [];
-      let totalBytes = 0;
-      for (const [id, b64] of Object.entries(bundle.snapshots_base64 ?? {})) {
-        if (!/^[0-9a-f]{64}$/.test(id)) {
-          throw new BackendError("invalid_import", `invalid snapshot id: ${id}`);
-        }
-        const bytes = base64ToBytes(b64);
-        totalBytes += bytes.byteLength;
-        if (totalBytes > MAX_EXPORT_TOTAL_BYTES) {
-          throw new BackendError("payload_too_large", "import bundle exceeds maximum size");
-        }
-        const computed = await sha256Hex(bytes);
-        if (computed !== id) {
-          throw new BackendError("invalid_import", `snapshot checksum mismatch for ${id}`);
-        }
-        snapshots.push({ id, bytes, byte_length: bytes.byteLength });
-      }
-      const snapIds = new Set(snapshots.map((s) => s.id));
-      for (const doc of bundle.documents ?? []) {
-        validateRelativeMarkdownPath(doc.path);
-        if (doc.base_snapshot_id && !snapIds.has(doc.base_snapshot_id)) {
-          throw new BackendError("invalid_import", `missing base snapshot for ${doc.path}`);
-        }
-        if (doc.current_snapshot_id && !snapIds.has(doc.current_snapshot_id)) {
-          throw new BackendError("invalid_import", `missing current snapshot for ${doc.path}`);
-        }
-      }
-
-      // Always create a fresh workspace UUID; never overwrite an existing one.
-      const newWorkspaceId = requireWebCryptoUuid();
-      const otherOwner =
-        bundle.workspace.instance_id !== currentInstanceId ||
-        bundle.workspace.user_id !== currentUserId;
-      const importedWs: WorkspaceRecord = {
-        ...bundle.workspace,
-        workspace_id: newWorkspaceId,
-        instance_id: currentInstanceId,
-        user_id: currentUserId,
-        imported_from_other_owner: otherOwner || bundle.workspace.imported_from_other_owner,
-        updated_at: Date.now(),
-      };
-
-      const tx = openTransaction(
-        db,
-        [
-          STORES.meta,
-          STORES.snapshots,
-          STORES.workspaces,
-          STORES.documents,
-          STORES.journals,
-          STORES.reconciliations,
-          STORES.publications,
-        ],
-        "readwrite",
-      );
-      const gen = await readDataGen(tx);
-      for (const snap of snapshots) {
-        tx.objectStore(STORES.snapshots).put(snap);
-      }
-      tx.objectStore(STORES.workspaces).add(importedWs);
-      for (const doc of bundle.documents ?? []) {
-        tx.objectStore(STORES.documents).put({ ...doc, workspace_id: newWorkspaceId });
-      }
-      for (const j of bundle.journals ?? []) {
-        tx.objectStore(STORES.journals).put({ ...j, workspace_id: newWorkspaceId });
-      }
-      if (bundle.reconciliation) {
-        tx.objectStore(STORES.reconciliations).put({
-          ...bundle.reconciliation,
-          workspace_id: newWorkspaceId,
-        });
-      }
-      for (const pub of bundle.publications ?? []) {
-        tx.objectStore(STORES.publications).put({
-          ...pub,
-          publication_id: requireWebCryptoUuid(),
-          workspace_id: newWorkspaceId,
-          scope: {
-            instance_id: currentInstanceId,
-            user_id: currentUserId,
-            repository_id: importedWs.repository_id,
-            workspace_id: newWorkspaceId,
-          },
-        });
-      }
-      await txDone(tx);
-      broadcast({
-        kind: "workspace_changed",
-        instance_id: currentInstanceId,
-        user_id: currentUserId,
-        workspace_id: newWorkspaceId,
-        data_generation: gen,
-      });
-      return importedWs;
     },
 
     async forgetLocalData(instanceId, userId) {

@@ -22,7 +22,6 @@ import type {
   ReconciliationChoices,
   ReconciliationRecord,
   WorkspaceContext,
-  WorkspaceExportBundle,
   WorkspaceRecord,
 } from "../api/hostedTypes";
 import type {
@@ -2462,43 +2461,6 @@ export class TeffStore {
       return true;
     } catch (error) {
       this.showError(error, "Still out of sync; both bodies preserved");
-      return false;
-    }
-  }
-
-  async exportHostedWorkspace(): Promise<void> {
-    const hw = this.hostedWorkspace;
-    if (!hw) return;
-    const bundle = await hw.exportBundle();
-    const json = JSON.stringify(bundle, null, 2);
-    const name = `teff-${hw.workspace.owner}-${hw.workspace.name}-${hw.workspace.workspace_id.slice(0, 8)}.json`;
-    const blob = new Blob([json], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  async importHostedWorkspace(bundle: WorkspaceExportBundle): Promise<boolean> {
-    const hb = this.hostedBackend;
-    const userId = this.hostedUser?.id ?? bundle.workspace.user_id;
-    if (!hb) return false;
-    try {
-      const imported = await hb.importWorkspaceBundle(bundle, userId);
-      await this.refreshHostedWorkspaces();
-      await this.selectHostedWorkspace(imported);
-      this.pushToast(
-        "success",
-        imported.imported_from_other_owner
-          ? "Imported as local copy (owner verification required before publishing)"
-          : "Imported workspace draft",
-        4000,
-      );
-      return true;
-    } catch (error) {
-      this.showError(error, "Import failed");
       return false;
     }
   }

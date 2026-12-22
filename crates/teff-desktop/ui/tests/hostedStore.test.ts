@@ -20,7 +20,6 @@ function makeWorkspaceRecord(): WorkspaceRecord {
     draft_revision: 0,
     busy_publication_id: null,
     pull_request: null,
-    imported_from_other_owner: false,
     created_at: 1,
     updated_at: 1,
   };
@@ -103,9 +102,6 @@ function makeFakeHostedWorkspace(
     recoverPublication: vi.fn(async () => {
       throw new Error("not used");
     }),
-    exportBundle: vi.fn(async () => {
-      throw new Error("not used");
-    }),
     downloadRawMarkdown: vi.fn(async () => {}),
     checkRemoteHead: vi.fn(async () => ({
       changed: false,
@@ -177,9 +173,6 @@ function makeFakeHostedBackend(): HostedBackend {
       throw new Error("not used");
     },
     bindWorkspace: () => {
-      throw new Error("not used");
-    },
-    importWorkspaceBundle: async () => {
       throw new Error("not used");
     },
     forgetLocalData: vi.fn(async () => 1),

@@ -1,6 +1,5 @@
 <script lang="ts">
   import { Check } from "@lucide/svelte";
-  import type { WorkspaceExportBundle } from "../api/hostedTypes";
   import type { TeffStore } from "../state/appStore.svelte";
 
   type MenuId = "file" | "edit" | "view" | "insert";
@@ -19,7 +18,6 @@
   let { store }: Props = $props();
   let openMenu = $state<MenuId | null>(null);
   let barEl = $state<HTMLElement | null>(null);
-  let importInput = $state<HTMLInputElement | null>(null);
 
   const hasDoc = $derived(store.view !== null);
   const canEdit = $derived(
@@ -84,35 +82,11 @@
     if (!raw || !raw.trim()) return;
     await store.renameFile(store.documentPath, raw.trim());
   }
-
-  async function handleImportChange(event: Event): Promise<void> {
-    const input = event.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    if (!file) return;
-    try {
-      const parsed = JSON.parse(await file.text()) as WorkspaceExportBundle;
-      await store.importHostedWorkspace(parsed);
-    } catch (err) {
-      store.pushToast(
-        "error",
-        err instanceof Error ? err.message : "Could not import workspace bundle",
-      );
-    } finally {
-      input.value = "";
-    }
-  }
 </script>
 
 <svelte:window onpointerdown={handleWindowPointerDown} onkeydown={handleKeydown} />
 
 <nav class="menubar" aria-label="Application menu" bind:this={barEl}>
-  <input
-    bind:this={importInput}
-    type="file"
-    accept="application/json,.json"
-    hidden
-    onchange={(e) => void handleImportChange(e)}
-  />
 
   {#each MENU_ORDER as id (id)}
     <div class="menu-wrap">
@@ -197,26 +171,6 @@
             </button>
             {#if store.isHosted}
               <div class="menu-sep" role="separator"></div>
-              <button
-                type="button"
-                class="menu-item"
-                role="menuitem"
-                onclick={() =>
-                  run(() => {
-                    importInput?.click();
-                  })}
-              >
-                <span>Import workspace JSON...</span>
-              </button>
-              <button
-                type="button"
-                class="menu-item"
-                role="menuitem"
-                disabled={!store.hostedWorkspace}
-                onclick={() => run(() => store.exportHostedWorkspace())}
-              >
-                <span>Export workspace JSON</span>
-              </button>
               <button
                 type="button"
                 class="menu-item"

@@ -20,7 +20,6 @@ import type {
   PublicationRecord,
   ReconciliationChoices,
   ReconciliationRecord,
-  WorkspaceExportBundle,
   WorkspaceRecord,
 } from "./hostedTypes";
 import type {
@@ -206,7 +205,6 @@ export interface HostedWorkspaceBackend extends DocumentBackend {
     publication: PublicationRecord,
     authorNodeId: string,
   ): Promise<{ status: "complete" | "uncertain" | "failed"; publication: PublicationRecord; workspace?: WorkspaceRecord }>;
-  exportBundle(): Promise<WorkspaceExportBundle>;
   downloadRawMarkdown(path: string): Promise<void>;
   checkRemoteHead(): Promise<{ head_oid: string; changed: boolean }>;
   saveJournalDraft(path: string, pendingBody: string | null, composerText: string | null, localRevision: number): Promise<void>;
@@ -249,7 +247,6 @@ export interface HostedBackend {
     branch: HostedBranch;
   }): Promise<WorkspaceRecord>;
   bindWorkspace(workspace: WorkspaceRecord): HostedWorkspaceBackend;
-  importWorkspaceBundle(bundle: WorkspaceExportBundle, userId: string): Promise<WorkspaceRecord>;
   forgetLocalData(userId: string): Promise<number>;
   getLatestCommits(repo: WorkspaceRecord, path?: string): Promise<HostedCommitNode[]>;
   onStorageEvent(handler: (event: { kind: string; workspace_id?: string; user_id?: string }) => void): Unsubscribe;
