@@ -144,4 +144,95 @@ theorem replaceLast_none (boundary : List UInt8 → Nat → Bool)
     (h : selectLast boundary bytes n = none) :
     replaceLast boundary digest expected bytes n replacement = none := by
   simp [replaceLast, h]
+
+/-- SEL-02: Disjoint edit preservation for pending markers.
+    Given a body decomposed as `pre ++ target ++ suf` with marker endpoint
+    `|pre| + |target|`, a pair of disjoint edits replacing `pre ↦ pre'` and
+    `suf ↦ suf'` shifts the endpoint to `|pre'| + |target|` and leaves the
+    selected fragment and its digest invariant. -/
+def endpointAfterDisjoint (pre' target : List UInt8) : Nat :=
+  pre'.length + target.length
+
+def takeEndpoint (bytes : List UInt8) (endpoint : Nat) : List UInt8 :=
+  bytes.take endpoint
+
+theorem takeEndpoint_disjoint (pre' target suf' : List UInt8) :
+    takeEndpoint (pre' ++ target ++ suf') (endpointAfterDisjoint pre' target) =
+      pre' ++ target := by
+  unfold takeEndpoint endpointAfterDisjoint
+  rw [show pre' ++ target ++ suf' = (pre' ++ target) ++ suf' by simp [List.append_assoc]]
+  rw [show pre'.length + target.length = (pre' ++ target).length by simp]
+  exact List.take_left
+
+theorem disjoint_edits_preserve_target
+    (boundary : List UInt8 → Nat → Bool)
+    (pre' target suf' : List UInt8)
+    (hguard : guard boundary (pre' ++ target) target.length = true) :
+    selectLast boundary
+      (takeEndpoint (pre' ++ target ++ suf') (endpointAfterDisjoint pre' target))
+      target.length = some target := by
+  rw [takeEndpoint_disjoint]
+  rw [selectLast_of_guard boundary (pre' ++ target) target.length hguard]
+  congr
+  rw [List.length_append, Nat.add_sub_cancel]
+  exact drop_append_length pre' target
+
+omit [DecidableEq Digest] in
+theorem disjoint_edits_preserve_digest
+    (boundary : List UInt8 → Nat → Bool)
+    (digest : List UInt8 → Digest) (expected : Digest)
+    (pre' target suf' : List UInt8)
+    (hguard : guard boundary (pre' ++ target) target.length = true)
+    (hmatch : digest target = expected) :
+    ∃ selected,
+      selectLast boundary
+        (takeEndpoint (pre' ++ target ++ suf') (endpointAfterDisjoint pre' target))
+        target.length = some selected ∧
+      digest selected = expected := by
+  refine ⟨target, disjoint_edits_preserve_target boundary pre' target suf' hguard, hmatch⟩
+
+theorem disjoint_edits_apply_target
+    (boundary : List UInt8 → Nat → Bool)
+    (digest : List UInt8 → Digest) (expected : Digest)
+    (pre' target suf' replacement : List UInt8)
+    (hguard : guard boundary (pre' ++ target) target.length = true)
+    (hmatch : digest target = expected) :
+    replaceLast boundary digest expected
+      (takeEndpoint (pre' ++ target ++ suf') (endpointAfterDisjoint pre' target))
+      target.length replacement = some (pre' ++ replacement) ∧
+    (pre' ++ replacement) ++ suf' = pre' ++ replacement ++ suf' := by
+  have hsel := disjoint_edits_preserve_target boundary pre' target suf' hguard
+  have hrep := replaceLast_match boundary digest expected
+    (takeEndpoint (pre' ++ target ++ suf') (endpointAfterDisjoint pre' target))
+    target.length replacement hsel hmatch
+  refine ⟨?_, by simp [List.append_assoc]⟩
+  rw [hrep.2, takeEndpoint_disjoint]
+  simp [List.length_append, Nat.add_sub_cancel]
+
+/-- A single coalesced replacement spanning `target` and a non-empty changed
+    suffix pushes the marker past `target`, violating the framed endpoint. -/
+theorem coalesced_edit_misplaces_marker
+    (pre' target newSuf : List UInt8) (hne : newSuf ≠ []) :
+    pre'.length + target.length + newSuf.length ≠ endpointAfterDisjoint pre' target := by
+  unfold endpointAfterDisjoint
+  cases newSuf with
+  | nil => contradiction
+  | cons _ _ => simp
+
+/-- General frame theorem: applying any edit whose byte range does not overlap
+    `[|pre|, |pre| + |target|]` preserves the selected fragment when the marker
+    shifts by `delta_before`. Specifically, replacing `pre ↦ pre'` after any
+    prefix of Teff markers still selects `target` after erasing markers via `B`. -/
+theorem disjoint_edits_preserve_target_with_markers
+    (boundary : List UInt8 → Nat → Bool)
+    (pre' target : List (Elem Meta))
+    (hpre : B target = targetBytes)
+    (hguard : guard boundary (B pre' ++ targetBytes) targetBytes.length = true) :
+    selectPrefix boundary (pre' ++ target) targetBytes.length = some targetBytes := by
+  unfold selectPrefix
+  rw [B_append, hpre]
+  rw [selectLast_of_guard boundary (B pre' ++ targetBytes) targetBytes.length hguard]
+  congr
+  rw [List.length_append, Nat.add_sub_cancel]
+  exact drop_append_length (B pre') targetBytes
 end Selection

@@ -823,4 +823,115 @@ proptest! {
         assert_eq!(git_ok(repo, &["rev-parse", "HEAD"]), head);
         assert_eq!(snapshot_worktree(repo), before);
     }
+
+    #[test]
+    fn sel02_disjoint_edits_preserve_pending_suggestion_and_apply_exact_target(
+        pre in text_with_prefix("P"),
+        pre_prime in text_with_prefix("Q"),
+        target in text_with_prefix("T"),
+        suf in text_with_prefix("S"),
+        suf_prime in text_with_prefix("U"),
+        replacement in text_with_prefix("R"),
+    ) {
+        prop_assume!(pre != pre_prime);
+        prop_assume!(suf != suf_prime);
+
+        // Append trailing newline so document formatting preserves exact body bytes.
+        let initial_body = format!("{pre}{target}{suf}\n");
+        let doc = teff_service::ByteDocument::from_bytes(initial_body.into_bytes()).expect("load");
+        let target_start = pre.len();
+        let target_end = pre.len() + target.len();
+
+        let with_suggestion = doc
+            .prepare(
+                &doc.content_token(),
+                teff_service::DocumentOperation::AddSuggestion(&teff_service::AddSuggestionRequest {
+                    actor: "alice".to_owned(),
+                    start: target_start,
+                    end: target_end,
+                    replacement: replacement.clone(),
+                    reason: "SEL-02".to_owned(),
+                    comment: None,
+                }),
+            )
+            .expect("add suggestion")
+            .document;
+        let view_before = with_suggestion.view("doc.md");
+        let disc_id = view_before.discussions[0].id.clone();
+        let version_id = view_before.discussions[0].proposals[0].version.id.clone();
+        let expected_sha = view_before.discussions[0].anchor.expected_sha1.clone();
+
+        // Disjoint edits: replace `pre -> pre_prime` and `suf -> suf_prime` without touching `target`.
+        let edits = vec![
+            BodyEdit {
+                start: 0,
+                end: pre.len(),
+                replacement: pre_prime.as_bytes().to_vec(),
+            },
+            BodyEdit {
+                start: target_end,
+                end: target_end + suf.len(),
+                replacement: suf_prime.as_bytes().to_vec(),
+            },
+        ];
+        let edited = with_suggestion
+            .prepare(
+                &with_suggestion.content_token(),
+                teff_service::DocumentOperation::DesktopDirectEdit(&DirectEditRequest { edits }),
+            )
+            .expect("disjoint desktop direct edits")
+            .document;
+        let view_after = edited.view("doc.md");
+        let expected_body = format!("{pre_prime}{target}{suf_prime}\n");
+        assert_eq!(view_after.body, expected_body);
+
+        let disc = view_after
+            .discussions
+            .iter()
+            .find(|d| d.id == disc_id)
+            .expect("discussion survives");
+        assert!(disc.synced, "SEL-02: disjoint edits must keep pending suggestion synced");
+        assert_eq!(disc.health, "clean");
+        assert_eq!(disc.anchor.marker_endpoint, pre_prime.len() + target.len());
+        assert_eq!(disc.anchor.expected_sha1, expected_sha);
+
+        // Applying the suggestion replaces strictly `target` and preserves `pre_prime` and `suf_prime`.
+        let applied = edited
+            .prepare(
+                &edited.content_token(),
+                teff_service::DocumentOperation::Review(&ReviewRequest {
+                    actor: "bob".to_owned(),
+                    steps: vec![ReviewStep::Accept {
+                        discussion_id: disc_id,
+                        version_id,
+                    }],
+                    preview: false,
+                }),
+            )
+            .expect("accept suggestion after disjoint edits")
+            .document;
+        assert_eq!(applied.view("doc.md").body, format!("{pre_prime}{replacement}{suf_prime}\n"));
+
+        // Witness for `Selection.coalesced_edit_misplaces_marker`: coalescing the same
+        // body transition into one span pushes the marker past `target` and detaches it.
+        let coalesced = with_suggestion
+            .prepare(
+                &with_suggestion.content_token(),
+                teff_service::DocumentOperation::DesktopDirectEdit(&DirectEditRequest {
+                    edits: vec![BodyEdit {
+                        start: 0,
+                        end: target_end + suf.len(),
+                        replacement: format!("{pre_prime}{target}{suf_prime}").into_bytes(),
+                    }],
+                }),
+            )
+            .expect("coalesced desktop direct edit")
+            .document;
+        let coalesced_disc = &coalesced.view("doc.md").discussions[0];
+        assert_eq!(
+            coalesced_disc.anchor.marker_endpoint,
+            pre_prime.len() + target.len() + suf_prime.len(),
+        );
+        assert!(!coalesced_disc.synced);
+    }
 }

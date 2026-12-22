@@ -719,8 +719,8 @@ describe("rendered schema export", () => {
 });
 
 describe("rendered generated Unicode properties", () => {
-  it("round-trips multibyte Markdown through parse, serialize, and reparse", () => {
-    fc.assert(
+  it("round-trips multibyte Markdown through parse, serialize, and reparse", async () => {
+    await fc.assert(
       fc.property(multilineUnicodeText, (body) => {
         const doc = parseRenderedMarkdown(body);
         const serialized = serializeRenderedMarkdown(doc);
@@ -731,8 +731,8 @@ describe("rendered generated Unicode properties", () => {
     );
   });
 
-  it("reconstructs generated body edits without corrupting multibyte text", () => {
-    fc.assert(
+  it("reconstructs generated body edits without corrupting multibyte text", async () => {
+    await fc.assert(
       fc.property(
         fc.tuple(multilineUnicodeText, multilineUnicodeText),
         ([oldBody, newBody]) => {
@@ -743,8 +743,8 @@ describe("rendered generated Unicode properties", () => {
     );
   });
 
-  it("rejects generated UTF-16 offsets inside surrogate pairs", () => {
-    fc.assert(
+  it("rejects generated UTF-16 offsets inside surrogate pairs", async () => {
+    await fc.assert(
       fc.property(
         fc.tuple(
           multilineUnicodeText,
