@@ -49,6 +49,7 @@ struct RawEngineManifest {
 pub struct Config {
     pub public_url: String,
     pub is_https: bool,
+    pub enable_hsts: bool,
     pub listen_addr: SocketAddr,
     pub assets_dir: PathBuf,
     pub engine_manifest: EngineManifest,
@@ -69,6 +70,7 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("public_url", &self.public_url)
             .field("is_https", &self.is_https)
+            .field("enable_hsts", &self.enable_hsts)
             .field("listen_addr", &self.listen_addr)
             .field("assets_dir", &self.assets_dir)
             .field("github_client_id", &self.github_client_id)
@@ -134,6 +136,9 @@ impl Config {
             _ => DEFAULT_MAX_UPSTREAM_REQUESTS,
         };
 
+        let disable_hsts = parse_optional_bool_env("TEFF_DISABLE_HSTS")?.unwrap_or(false);
+        let enable_hsts = is_https && !disable_hsts;
+
         let instance_id = derive_instance_id(&public_url, &github_client_id);
         let github_install_url =
             format!("{PROD_GITHUB_WEB_ORIGIN}/apps/{github_app_slug}/installations/new");
@@ -141,6 +146,7 @@ impl Config {
         Ok(Self {
             public_url,
             is_https,
+            enable_hsts,
             listen_addr,
             assets_dir,
             engine_manifest,
@@ -196,6 +202,7 @@ impl Config {
         Ok(Self {
             public_url: canonical,
             is_https,
+            enable_hsts: is_https,
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             assets_dir,
             engine_manifest,
@@ -305,6 +312,27 @@ fn validate_app_slug(raw: &str) -> Result<String, ConfigError> {
         ));
     }
     Ok(raw.to_owned())
+}
+
+pub fn parse_optional_bool_env(key: &str) -> Result<Option<bool>, ConfigError> {
+    let Ok(raw) = std::env::var(key) else {
+        return Ok(None);
+    };
+    parse_optional_bool_str(&raw, key)
+}
+
+pub fn parse_optional_bool_str(raw: &str, key: &str) -> Result<Option<bool>, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        _ => Err(ConfigError(format!(
+            "{key} must be a boolean (true/false/1/0/yes/no/on/off)"
+        ))),
+    }
 }
 
 fn require_env(key: &str) -> Result<String, ConfigError> {
