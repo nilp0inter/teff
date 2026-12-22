@@ -4213,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "teff-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -4223,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "teff-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "teff-merkle",
@@ -4232,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "teff-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gdk",
  "gtk",
@@ -4248,7 +4248,7 @@ dependencies = [
 
 [[package]]
 name = "teff-format"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "pulldown-cmark",
  "quick-xml 0.42.0",
@@ -4259,11 +4259,11 @@ dependencies = [
 
 [[package]]
 name = "teff-git"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "teff-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rmcp",
  "schemars 1.2.3",
@@ -4277,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "teff-merge"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "diffy",
  "teff-core",
@@ -4286,14 +4286,14 @@ dependencies = [
 
 [[package]]
 name = "teff-merkle"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "sha1",
 ]
 
 [[package]]
 name = "teff-scenarios"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "rmcp",
@@ -4310,7 +4310,7 @@ dependencies = [
 
 [[package]]
 name = "teff-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -4331,7 +4331,7 @@ dependencies = [
 
 [[package]]
 name = "teff-service"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atomic-write-file",
  "fs4",
@@ -4349,7 +4349,7 @@ dependencies = [
 
 [[package]]
 name = "teff-wasm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde-wasm-bindgen",
